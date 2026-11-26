@@ -107,6 +107,22 @@ public:
                     return;
                 }
 
+                const auto* movement = registry.GetComponent<CharacterMovement>(npc);
+                auto* tactical = registry.GetComponent<NpcTacticalComponent>(npc);
+                const bool sprinting = movement && NpcCombatDecisionRules::IsSprinting(*movement);
+                if (sprinting)
+                {
+                    // StateSystem has committed this frame's movement by now.
+                    // Sprinting interrupts aim and the current moving burst.
+                    // On slowing down, the NPC must aim again before firing.
+                    combat.rangedAimTime = 0.0f;
+                    if (tactical)
+                    {
+                        tactical->movingAimTime = 0.0f;
+                        tactical->movingBurstShotsRemaining = 0;
+                    }
+                }
+
                 // Сначала находим сущность экипированного оружия, затем берём
                 // находящийся на ней WeaponComponent.
                 auto* weapon = registry.GetComponent<WeaponComponent>(
@@ -137,10 +153,15 @@ public:
                     return;
                 }
 
-                // Тактический компонент хранит сведения об обходе противника
-                // и таймер прицеливания во время движения. Он необязателен.
-                auto* tactical =
-                    registry.GetComponent<NpcTacticalComponent>(npc);
+                // Leave reload handling above so sprinting only blocks shots.
+                // Both the walking and the stationary fire paths share this gate.
+                if (sprinting)
+                {
+                    combat.rangedStatus = "Sprinting: cannot fire";
+                    return;
+                }
+                if (!movement)
+                    return;
 
                 const auto* modules =
                     registry.GetComponent<NpcCombatModulesComponent>(npc);
@@ -165,7 +186,16 @@ public:
                     movingFireEnabled && tactical &&
                     NpcCombatDecisionRules::CanUseMovingFire(
                         brain.state,
-                        combat.targetVisible);
+                        combat.targetVisible,
+                        *movement);
+                const bool suppressing = tactical &&
+                    tactical->role == NpcSquadRole::Suppressor &&
+                    tactical->suppressionShotsRemaining > 0 &&
+                    combat.IsRecheckingContact() &&
+                    !movement->isMoving &&
+                    (brain.state == NpcState::Chasing ||
+                        brain.state == NpcState::Searching ||
+                        brain.state == NpcState::Attacking);
 
                 if (!engagementEnabled)
                 {
@@ -205,7 +235,10 @@ public:
 
                 // Без movingFire NPC обязан быть в состоянии Attacking.
                 // В обоих случаях он обязан лично видеть цель в этом кадре.
-                if ((!movingFire && brain.state != NpcState::Attacking) || !combat.targetVisible)
+                // Режим движения и состояние определяют допустимый тип огня.
+                // Личная видимость остаётся общим условием для обоих режимов.
+                if (!suppressing &&
+                    ((!movingFire && brain.state != NpcState::Attacking) || !combat.targetVisible))
                 {
                     combat.rangedStatus = "No visible target in firing stance";
                     return;
@@ -213,7 +246,13 @@ public:
 
                 // Для стрельбы на ходу берётся movingAimTime, для обычной атаки
                 // — rangedAimTime. До окончания задержки NPC только целится.
-                if ((movingFire ? tactical->movingAimTime : combat.rangedAimTime) < combat.rangedAimDelay)
+                // Both fire modes pay the same local arm/head injury delay.
+                // Weapon damage, shot accuracy and the normal firing interval
+                // still come from the equipped weapon's existing rules.
+                const float injuryAimDelay = combat.rangedAimDelay *
+                    vitals->body.AimDelayScale(vitals->maxHealth);
+                if (!suppressing &&
+                    (movingFire ? tactical->movingAimTime : combat.rangedAimTime) < injuryAimDelay)
                 {
                     combat.rangedStatus = "Aiming";
                     return;
@@ -277,10 +316,6 @@ public:
                 const auto* transform =
                     registry.GetComponent<TransformComponent>(npc);
 
-                // Компонент движения обязателен по текущему контракту системы.
-                const auto* movement =
-                    registry.GetComponent<CharacterMovement>(npc);
-
                 // Модель содержит скелет и кость руки, к которой привязано оружие.
                 const auto* mesh =
                     registry.GetComponent<MeshRendererComponent>(npc);
@@ -293,7 +328,6 @@ public:
                 // оружия и направление выстрела.
                 if (!target ||
                     !transform ||
-                    !movement ||
                     !mesh ||
                     !mesh->model ||
                     !animation)
@@ -363,8 +397,8 @@ public:
                 // относительно позиции самого NPC.
                 const float targetYaw =
                     std::atan2(
-                        target->position.x - transform->position.x,
-                        target->position.z - transform->position.z) +
+                        combat.visibleAimPoint.x - transform->position.x,
+                        combat.visibleAimPoint.z - transform->position.z) +
                     XM_PI;
 
                 // Получаем кратчайшую разницу между текущим и нужным углом.
@@ -495,6 +529,12 @@ public:
                     debugSettings,
                     device,
                     jobs);
+                if (tactical)
+                {
+                    tactical->lastShotWasSuppression = fired && suppressing;
+                    if (fired && suppressing)
+                        --tactical->suppressionShotsRemaining;
+                }
 
                 // Сохраняем результат для просмотра в отладчике NPC.
                 combat.rangedStatus = fired
@@ -510,6 +550,12 @@ public:
                 // только при свободном луче либо попадании луча в текущую цель.
                 if (tactical)
                 {
+                    // Отдельно запоминаем результат стационарного выхода из
+                    // укрытия. CoverSystem использует именно факт настоящего
+                    // выстрела, а не просто время, проведённое у края стены.
+                    if (fired && !movingFire && tactical->exposed)
+                        tactical->firedFromCurrentPeek = true;
+
                     tactical->firedOnRoute =
                         fired &&
                         movingFire &&

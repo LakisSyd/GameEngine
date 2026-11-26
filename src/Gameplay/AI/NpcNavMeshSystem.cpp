@@ -2,6 +2,7 @@
 
 #if NPC_NAVMESH_ENABLED
 
+#include "NpcBattleTelemetry.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -41,6 +43,13 @@
 // право использовать прямое движение — отсутствие NavMesh не должно стопорить AI.
 namespace
 {
+    std::optional<std::chrono::steady_clock::time_point> g_battleClock;
+
+    auto NavigationNow()
+    {
+        return g_battleClock ? *g_battleClock : std::chrono::steady_clock::now();
+    }
+
     // Флаг проходимого полигона и номер обычной наземной области Detour.
     constexpr unsigned short NAV_FLAG_WALK = 0x01;
     constexpr unsigned char NAV_AREA_GROUND = 0;
@@ -1271,7 +1280,7 @@ namespace
         if (existing != g_roomMeshes.end())
         {
             RoomNavMesh* cached = existing->second.get();
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = NavigationNow();
             if (cached && now >= cached->nextGeometryCheck)
             {
                 // Сравнение подписей намного дешевле полной сборки Recast, но и
@@ -1300,7 +1309,7 @@ namespace
         auto mesh = BuildRoomNavMesh(registry, roomEntity);
         mesh->geometryFingerprint = CalculateRoomGeometryFingerprint(registry, roomEntity);
         mesh->nextGeometryCheck =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
+            NavigationNow() + std::chrono::milliseconds(750);
         RoomNavMesh* result = mesh.get();
         g_roomMeshes.emplace(roomEntity, std::move(mesh));
         OutputDebugStringA(("[NPC NavMesh] " + result->status +
@@ -1310,7 +1319,7 @@ namespace
 
     RoomNavMesh* GetOrBuildWorld(ECSRegistry& registry)
     {
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = NavigationNow();
         if (g_worldMesh && now < g_worldMesh->nextGeometryCheck)
             return g_worldMesh.get();
 
@@ -1346,6 +1355,7 @@ namespace
         const DirectX::XMFLOAT3& target,
         CachedPath& cache)
     {
+        const NpcBattleTelemetry::Scope telemetry(NpcBattleTelemetry::TimedSection::Navigation);
         if (!room.mesh || !room.query)
         {
             cache.status = room.status.empty() ? "Room NavMesh unavailable" : room.status;
@@ -1385,10 +1395,12 @@ namespace
 
         dtPolyRef polygonPath[MAX_POLY_PATH]{};
         int polygonPathCount = 0;
-        if (dtStatusFailed(room.query->findPath(
+        const bool hasPolygonPath = !dtStatusFailed(room.query->findPath(
                 startRef, targetRef, nearestStart, nearestTarget,
-                &filter, polygonPath, &polygonPathCount, MAX_POLY_PATH)) ||
-            polygonPathCount <= 0)
+                &filter, polygonPath, &polygonPathCount, MAX_POLY_PATH)) &&
+            polygonPathCount > 0;
+        NpcBattleTelemetry::PathQuery(false, hasPolygonPath);
+        if (!hasPolygonPath)
         {
             cache.status = "Detour could not find a polygon path";
             return false;
@@ -1446,8 +1458,12 @@ namespace
         RoomNavMesh& room,
         const DirectX::XMFLOAT3& start,
         const DirectX::XMFLOAT3& desiredPoint,
-        DirectX::XMFLOAT3& outPoint)
+        DirectX::XMFLOAT3& outPoint,
+        std::vector<DirectX::XMFLOAT3>* route = nullptr)
     {
+        if (route)
+            route->clear();
+        const NpcBattleTelemetry::Scope telemetry(NpcBattleTelemetry::TimedSection::Navigation);
         if (!room.mesh || !room.query)
             return false;
 
@@ -1475,14 +1491,33 @@ namespace
 
         dtPolyRef polygonPath[MAX_POLY_PATH]{};
         int polygonPathCount = 0;
-        if (dtStatusFailed(room.query->findPath(
+        const bool reachesTarget = !dtStatusFailed(room.query->findPath(
                 startRef, targetRef, nearestStart, nearestTarget,
-                &filter, polygonPath, &polygonPathCount, MAX_POLY_PATH)) ||
-            polygonPathCount <= 0 || polygonPath[polygonPathCount - 1] != targetRef)
+                &filter, polygonPath, &polygonPathCount, MAX_POLY_PATH)) &&
+            polygonPathCount > 0 && polygonPath[polygonPathCount - 1] == targetRef;
+        NpcBattleTelemetry::PathQuery(true, reachesTarget);
+        if (!reachesTarget)
         {
             return false;
         }
 
+        if (route)
+        {
+            float corners[MAX_STRAIGHT_PATH * 3]{};
+            unsigned char flags[MAX_STRAIGHT_PATH]{};
+            int count = 0;
+            const dtStatus status = room.query->findStraightPath(nearestStart,
+                nearestTarget, polygonPath, polygonPathCount, corners,
+                flags, nullptr, &count, MAX_STRAIGHT_PATH);
+            if (dtStatusFailed(status) || count <= 0 ||
+                !(flags[count - 1] & DT_STRAIGHTPATH_END))
+                return false;
+
+            route->reserve(static_cast<std::size_t>(count) + 1);
+            route->push_back(start);
+            for (int i = 0; i < count; ++i)
+                route->push_back({corners[i * 3], corners[i * 3 + 1], corners[i * 3 + 2]});
+        }
         outPoint = { nearestTarget[0], nearestTarget[1], nearestTarget[2] };
         return true;
     }
@@ -1490,6 +1525,18 @@ namespace
 
 namespace NpcNavMeshSystem
 {
+    void SetBattleClock(double seconds)
+    {
+        if (seconds < 0.0)
+        {
+            g_battleClock.reset();
+            return;
+        }
+        g_battleClock = std::chrono::steady_clock::time_point{} +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(seconds));
+    }
+
     // Возвращает следующую точку кешированного пути. При изменении цели,
     // комнаты, revision или fingerprint геометрии путь строится заново.
     bool FindNextWaypoint(
@@ -1546,11 +1593,14 @@ namespace NpcNavMeshSystem
         Entity currentRoom,
         const DirectX::XMFLOAT3& start,
         const DirectX::XMFLOAT3& desiredPoint,
-        DirectX::XMFLOAT3& outPoint)
+        DirectX::XMFLOAT3& outPoint,
+        std::vector<DirectX::XMFLOAT3>* route)
     {
+        if (route)
+            route->clear();
         RoomNavMesh* room = GetOrBuildNavigationMesh(registry, currentRoom);
         return room && FindConnectedProjectedPoint(
-            *room, start, desiredPoint, outPoint);
+            *room, start, desiredPoint, outPoint, route);
     }
 
     // Ищет динамический AABB на коротком отрезке до desiredWaypoint и выдаёт
@@ -1647,7 +1697,7 @@ namespace NpcNavMeshSystem
             return false;
         }
 
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = NavigationNow();
         DynamicAvoidanceMemory& memory = g_dynamicAvoidance[npc];
         float preferredSide = bestCross >= 0.0f ? -1.0f : 1.0f;
         if (memory.obstacle == bestObstacle && now < memory.keepSideUntil)

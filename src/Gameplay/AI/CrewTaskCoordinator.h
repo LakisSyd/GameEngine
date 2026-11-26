@@ -127,6 +127,8 @@ public:
             }
         }
 
+        // Список исполнителей строится отдельно от реестра заявок.
+        // Сортировка по Entity задаёт устойчивый порядок раздачи свободных задач.
         std::vector<Entity> crew;
         registry.ForEach<NPCComponent, NpcBrainComponent>(
             [&](Entity entity, NPCComponent&, NpcBrainComponent&)

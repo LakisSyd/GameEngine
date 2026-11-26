@@ -71,6 +71,8 @@ public:
                 // Фракционный боец не должен каждый кадр сбрасываться
                 // в Idle старой crew-utility системой. isHostile остаётся
                 // только как обратная совместимость со старыми сценами.
+                // Допуск к мирной автоматике проверяется до подсчёта оценки.
+                // Состав компонентов и доступность исполнителя разделяют контуры задач.
                 const bool factionCombatant = combat && faction &&
                     faction->faction != FactionId::Neutral;
                 const bool unavailable =

@@ -535,6 +535,7 @@ private:
 
         const NpcCoverSearchResult search = NpcCoverQuery::FindBest(
             registry,
+            npc,
             combat.targetEntity,
             brain.currentRoom,
             transform.position,
@@ -544,7 +545,9 @@ private:
             true,
             rejectCurrent && hadCurrentCover
                 ? &previousCoverPosition
-                : nullptr);
+                : nullptr,
+            1.5f,
+            combat.RecentRouteContact());
         if (!search.found)
         {
             tactical->rejectedCover = previousRejectedCover;

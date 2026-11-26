@@ -57,6 +57,7 @@ struct NpcDebugDamageRequest
     DamageEvent::DamageType type = DamageEvent::DamageType::Physical;
     // true имитирует близкий промах: угроза есть, здоровье не уменьшается.
     bool nearMiss = false;
+    CharacterBodyPart bodyPart = CharacterBodyPart::Unspecified;
 };
 
 // Боевые команды Studio не являются обычным NpcCommand: они проверяют один
@@ -90,6 +91,7 @@ struct NpcSimulationStudio
 {
     // Окно и сбор истории включены.
     inline static bool enabled = false;
+    inline static bool drawBodyZones = false;
     // Симуляция остановлена между шагами.
     inline static bool paused = true;
     // Разрешить ровно один штатный тик даже при paused == true.
@@ -124,6 +126,11 @@ struct NpcSimulationStudio
 
     // История возвращается только для чтения; добавлять события надо PushEvent().
     static const std::deque<NpcDebugEvent>& Events() { return s_events; }
+
+    static std::string DisplayRuntimeText(const std::string& text)
+    {
+        return russianInterface ? TranslateRuntimeText(text) : text;
+    }
 
     // Полностью начинает новую диагностическую сессию.
     static void ClearHistory()
@@ -245,7 +252,11 @@ struct NpcSimulationStudio
                 current.tacticReason = tactical->tacticReason;
                 current.status = tactical->status;
                 current.transition = tactical->lastTacticalTransition;
-                current.noProgressTime = tactical->noProgressTime;
+                current.coverRouteDecision = tactical->lastCoverRouteDecision;
+                current.coverRouteLength = tactical->lastCoverRouteLength;
+                current.coverRoutesRejectedForContact = tactical->coverRejectedContactRoute;
+                current.coverRoutesRejectedForLength = tactical->coverRejectedLongRoute;
+                current.noProgressTime = (std::max)(brain.stuckTimer, tactical->noProgressTime);
             }
 
             auto [it, inserted] = s_snapshots.try_emplace(npc, current);
@@ -327,6 +338,20 @@ struct NpcSimulationStudio
                     "Обновлена причина тактического решения",
                     TranslateRuntimeText(details),
                     "Tactical decision reason updated", details);
+            }
+            if (!current.coverRouteDecision.empty() &&
+                (previous.coverRouteDecision != current.coverRouteDecision ||
+                    previous.cover != current.cover || previous.dynamicCover != current.dynamicCover))
+            {
+                std::ostringstream details, detailsEnglish;
+                details << TranslateRuntimeText(current.coverRouteDecision)
+                    << " | Длина: " << current.coverRouteLength << " м | Отказы по контакту: "
+                    << current.coverRoutesRejectedForContact << " | По длине: " << current.coverRoutesRejectedForLength;
+                detailsEnglish << current.coverRouteDecision << " | Length: "
+                    << current.coverRouteLength << " m | Rejected for contact: "
+                    << current.coverRoutesRejectedForContact << " | For length: " << current.coverRoutesRejectedForLength;
+                PushEvent(timeSeconds, npc, NpcDebugEventCategory::Navigation,
+                    "Решение о маршруте к укрытию", details.str(), "Cover route decision", detailsEnglish.str());
             }
             if (previous.commandRevision != current.commandRevision)
             {
@@ -534,6 +559,22 @@ private:
             { "Reloading behind cover", "Перезаряжаюсь за укрытием" },
             { "Leaving cover for a firing peek", "Резко выхожу из укрытия для стрельбы" },
             { "Current cover no longer protects", "Текущее укрытие больше не защищает" },
+            { "Injuries require a protected position", "Локальные повреждения требуют защищённой позиции" },
+            { "Aborted unsafe cover route", "Опасный маршрут к укрытию отменён" },
+            { "Repeated hits on a long cover route", "Повторные попадания на длинном маршруте к укрытию" },
+            { "Cover route crosses a visible opponent", "Маршрут проходит рядом с видимым противником" },
+            { "Cover route exceeds the wounded escape budget", "Маршрут слишком длинный для раненого NPC под огнём" },
+            { "No reachable protected cover route", "Достижимый защищённый маршрут не найден" },
+            { "Cover route assigned", "Маршрут к укрытию назначен" },
+            { "Cover route assigned after comparison", "Маршрут назначен после сравнения с текущим укрытием" },
+            { "Cover route assigned after protection failed", "Маршрут назначен после потери защиты текущего укрытия" },
+            { "Kept current cover after comparison", "После сравнения сохранено текущее укрытие" },
+            { "Not evaluated", "Маршрут ещё не оценивался" },
+            { "Reloading a low magazine behind cover", "Перезаряжаю неполный магазин в укрытии" },
+            { "Protected wait provides time for a partial reload", "Защищённая пауза позволяет пополнить магазин" },
+            { "Changing opening along the same wall", "Меняю выход у той же стены" },
+            { "The previous opening produced repeated failed peeks", "Предыдущий выход несколько раз оказался неудачным" },
+            { "Local cover route assigned", "Назначено локальное перемещение у стены" },
             { "Rechecking current cover protection", "Повторно проверяю защиту текущего укрытия" },
             { "A cover ray failed briefly; waiting for confirmation", "Один луч кратко потерял защиту: жду подтверждения" },
             { "Holding firing position: no recent incoming fire", "Удерживаю огневую позицию: недавнего обстрела нет" },
@@ -598,6 +639,10 @@ private:
         std::string status;
         std::string transition;
         std::string blockedReason;
+        std::string coverRouteDecision;
+        float coverRouteLength = 0.0f;
+        int coverRoutesRejectedForContact = 0;
+        int coverRoutesRejectedForLength = 0;
         // Положение в маршруте через двери.
         std::size_t routeIndex = 0;
         std::size_t routeSize = 0;

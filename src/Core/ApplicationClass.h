@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <vector>
 #include <memory>
+#include <optional>
+#include <chrono>
 #include <unordered_set>
 #include <unordered_map>
 #include "D3DClass.h"
@@ -66,9 +68,11 @@
 #include "../../NpcCombatSystem.h"
 #include "../../GameTimer.h"
 #include "../../WorldEventLog.h"
+#include "NpcBattleOptions.h"
 class Renderer;
 class SkyShaderClass;
 class GrassRenderer;
+class NpcBattleDiagnostics;
 
 const bool  FULL_SCREEN = false;
 const bool  VSYNC_ENABLED = false;
@@ -84,18 +88,17 @@ class ApplicationClass
 public:
     bool ReloadSkyBox(std::string newSkyboxPath);
     ID3D11ShaderResourceView* LoadSkyboxFromWorldSettings(ID3D11Device* device, ID3D11DeviceContext* context);
-   ApplicationClass()
-        : m_assetLoadSystem(m_jobSystem)
-    {
-    }
+    ApplicationClass();
     ApplicationClass(const ApplicationClass&) = delete;
     ApplicationClass& operator=(const ApplicationClass&) = delete;
-    ~ApplicationClass() { Shutdown(); }
+    ~ApplicationClass();
 
-    bool Initialize(int screenWidth, int screenHeight, HWND hwnd);
+    bool Initialize(int screenWidth, int screenHeight, HWND hwnd,
+        const NpcBattleOptions* battleOptions = nullptr);
     void CreatePhysicsTestScene();
     void Shutdown();
     bool Frame(float dt);
+    bool BattleQaSucceeded() const { return m_battleQaSucceeded; }
     bool IsEditorMode() const { return m_engineMode == EngineMode::Editor; }
     void SyncCompartmentPositions();
     void UpdatePhysics(float dt);
@@ -156,6 +159,37 @@ private:
     void RemoveTestRifleVisuals();
     void UpdateTestRifleVisuals();
     void UpdateNpcWeaponVisuals();
+    bool PrepareBattleQa();
+    bool LoadBattleQaScript(const std::vector<Entity>& iridian,
+        const std::vector<Entity>& sirius);
+    void ApplyBattleQaScript(unsigned int tick);
+    float BeginBattleQaTick();
+    bool FinishBattleQaTick();
+    static bool MoveDebugCharacter(ECSRegistry& registry, Entity entity,
+        const DirectX::XMFLOAT3& position);
+    struct BattleScriptAction
+    {
+        enum class Type { Move, Reload, Hold, Resume, Magazine, Damage, WalkTo }
+            type = Type::Move;
+        unsigned int tick = 0;
+        Entity entity = INVALID_ENTITY;
+        DirectX::XMFLOAT3 position{};
+        int rounds = 0;
+        float damage = 0.0f;
+        std::uint8_t bodyPart = 0;
+        bool accepted = false;
+    };
+    std::optional<NpcBattleOptions> m_battleOptions;
+    std::unique_ptr<NpcBattleDiagnostics> m_battleDiagnostics;
+    std::vector<BattleScriptAction> m_battleScript;
+    std::size_t m_nextBattleAction = 0;
+    unsigned int m_battleFrame = 0;
+    bool m_battleQaSucceeded = false;
+    std::chrono::steady_clock::time_point m_battleBegin{};
+    std::chrono::steady_clock::time_point m_battleTickStart{};
+    double m_battleStepTotalMs = 0.0;
+    double m_battleStepPeakMs = 0.0;
+    std::uint64_t m_battleCpuBegin100ns = 0;
     std::unordered_set<Entity> m_loadedWeaponProfiles;
     struct WeaponViewSnapshot
     {
@@ -279,6 +313,7 @@ private:
     ID3D11ShaderResourceView* m_skySRV = nullptr;  // ?? НОВОЕ
 
     bool m_wasF5Down = false;
+    bool m_startArenaPlay = false;
     bool m_weaponQA = false;
     bool m_weaponDemo = false;
     int m_weaponQAFrame = 0;

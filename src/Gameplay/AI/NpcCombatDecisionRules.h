@@ -5,6 +5,47 @@
 // Чистые правила, общие для исполнения и регрессионных тестов.
 namespace NpcCombatDecisionRules
 {
+    // Проверяем конечную точку до построения маршрута. Пара может обходить
+    // противника сбоку, но не должна расходиться дальше ради одной позиции.
+    // Уже разошедшейся паре разрешено сокращать разрыв; выход из ближнего
+    // контакта и бегство под огнём сохраняют приоритет самосохранения.
+    inline bool AllowsSquadDestination(
+        const NpcTacticalComponent& tactical,
+        const DirectX::XMFLOAT3& current,
+        const DirectX::XMFLOAT3& destination,
+        const DirectX::XMFLOAT3& lastKnownThreat)
+    {
+        if (tactical.role == NpcSquadRole::None ||
+            tactical.squadBuddy == INVALID_ENTITY)
+            return true;
+
+        const float currentThreat = std::sqrt(
+            NpcCombatMath::HorizontalDistanceSquared(current, lastKnownThreat));
+        const float nextThreat = std::sqrt(
+            NpcCombatMath::HorizontalDistanceSquared(destination, lastKnownThreat));
+        // Не направляем стрелка к стене прямо у последнего контакта.
+        // Если он уже оказался близко, разрешаем только выход из опасной зоны.
+        if (nextThreat < 5.0f && nextThreat + 0.25f < currentThreat)
+            return false;
+        if (tactical.underFireTime > 0.0f)
+            return true;
+        // Фланг — боковой угол, а не отступление за спину всего отряда.
+        // Защита раненого и выход из ближнего контакта важнее этого правила.
+        if (tactical.role == NpcSquadRole::Flanker &&
+            tactical.injuryCaution < 0.5f && currentThreat >= 4.0f &&
+            nextThreat > currentThreat + 4.0f)
+            return false;
+
+        const float currentGap = std::sqrt(
+            NpcCombatMath::HorizontalDistanceSquared(current, tactical.squadBuddyAnchor));
+        const float nextGap = std::sqrt(
+            NpcCombatMath::HorizontalDistanceSquared(destination, tactical.squadBuddyAnchor));
+        const bool escapingCloseContact = currentThreat < 4.0f &&
+            nextThreat > currentThreat + 1.0f;
+        if (!escapingCloseContact && nextGap > (std::max)(11.0f, currentGap + 1.5f))
+            return false;
+        return true;
+    }
     // Вплотную персонаж замечает противника боковым зрением, по звуку и контакту
     // капсул. Это только обход FOV: препятствия по-прежнему проверяет raycast.
     inline bool HasCloseProximityAwareness(
@@ -46,31 +87,45 @@ namespace NpcCombatDecisionRules
     {
         return visible && firedFromHere && !underFire && separated;
     }
-    // Стрельба на ходу разрешена только внутри боевого перемещения. Chasing
-    // означает сближение/смену угла, TakingCover — путь к cover/peek position.
-    // Патруль, ремонт и ручная команда сюда не входят. Одного targetEntity тоже
-    // недостаточно: NPC обязан лично видеть цель именно в текущем кадре.
-    inline bool CanUseMovingFire(NpcState state, bool visible)
+    // Проверяем фактический бег и позу оружия. Один запрос wantsRun
+    // ещё не означает, что капсула перешла на спринт.
+    inline bool IsSprinting(const CharacterMovement& movement)
+    {
+        return movement.isRunning ||
+            movement.locomotionState == PlayerLocomotionState::Run;
+    }
+
+    // Короткие очереди разрешены только на шаге по боевому маршруту,
+    // пока NPC лично видит цель в текущем кадре.
+    inline bool CanUseMovingFire(
+        NpcState state, bool visible, const CharacterMovement& movement)
     {
         const bool combatMovement =
             state == NpcState::Chasing ||
             state == NpcState::TakingCover;
-        return visible && combatMovement;
+        return visible && combatMovement && movement.isMoving &&
+            movement.locomotionState == PlayerLocomotionState::Walk &&
+            !IsSprinting(movement);
     }
     // Возврат за стену — аварийный рывок. Выход к peekPosition,
     // наоборот, не помечаем бегом: для него будет отдельная lean-анимация.
-    // При погоне бежим, если путь длинный или NPC недавно получил огонь.
+    // При погоне учитываем оставшийся ход до огневой дистанции. Входящий
+    // огонь влияет на решение об укрытии, а короткое сближение остаётся шагом.
     inline bool ShouldRunDuringCombat(
         NpcState state,
         bool movingToPeek,
-        bool underFire,
         float distance,
+        float arrivalRange,
         float runDistance)
     {
         if (state == NpcState::TakingCover)
             return !movingToPeek;
         if (state == NpcState::Chasing)
-            return underFire || distance >= (std::max)(0.0f, runDistance);
+        {
+            const float remainingDistance = distance - arrivalRange;
+            return remainingDistance > 0.0f &&
+                remainingDistance >= (std::max)(0.0f, runDistance);
+        }
         return false;
     }
 
@@ -91,30 +146,6 @@ namespace NpcCombatDecisionRules
     inline bool ShouldRelocateAfterFailedPeeks(int failedPeeks, int limit)
     {
         return failedPeeks >= (std::max)(1, limit);
-    }
-
-    // Количество безопасных выходов, после которого один и тот же угол уже
-    // считается прочитанным противником. Штурмовик чаще меняет направление,
-    // оборонительный NPC дольше использует надёжную позицию.
-    inline int PeekCyclesBeforeReposition(NpcTacticalStyle style)
-    {
-        switch (style)
-        {
-        case NpcTacticalStyle::Assault: return 1;
-        case NpcTacticalStyle::Balanced: return 2;
-        case NpcTacticalStyle::Defensive: return 3;
-        default: return 2;
-        }
-    }
-
-    inline bool ShouldRepositionAfterPeekCycle(
-        NpcTacticalStyle style,
-        int completedPeeks,
-        int failedPeeks,
-        int failedPeekLimit)
-    {
-        return ShouldRelocateAfterFailedPeeks(failedPeeks, failedPeekLimit) ||
-            completedPeeks >= PeekCyclesBeforeReposition(style);
     }
 
     // Тихая атака не выдаёт направление. Обычное попадание

@@ -157,6 +157,12 @@ public:
     bool SaveScene(const std::string& filename);
     bool LoadScene(const std::string& filename,
         ID3D11Device* device, ID3D11DeviceContext* deviceContext);
+    static constexpr const char* CombatArenaFilename = "CombatTrainingGround.json";
+    enum class ArenaCharacter { Iridian, Sirius, Player };
+    bool IsCombatArenaLoaded() const { return m_combatArenaLoaded; }
+    Entity SpawnArenaCharacter(ArenaCharacter kind, ID3D11Device* device,
+        ID3D11DeviceContext* deviceContext, std::string& status,
+        const DirectX::XMFLOAT3* scenarioPosition = nullptr);
     bool SaveWeaponProfile(
         const WeaponComponent& weapon,
         const std::string& filename = "");
@@ -227,7 +233,9 @@ public:
     // РћР±РЅРѕРІР»РµРЅРёРµ Рё СЂРµРЅРґРµСЂ
     // =========================================================================
     void UpdateAll(float deltaTime, Entity player,
-        CameraClass* previewCamera = nullptr, btDynamicsWorld* previewWorld = nullptr);
+        CameraClass* previewCamera = nullptr, btDynamicsWorld* previewWorld = nullptr,
+        Entity studioPreviewEntity = INVALID_ENTITY,
+        float studioPreviewDeltaTime = 0.0f);
 
     int RenderAllECS(
         ID3D11DeviceContext* context,
@@ -345,6 +353,7 @@ private:
 	WorldSettings m_worldSettings;
 
     ECSRegistry m_registry;
+    bool m_combatArenaLoaded = false;
 
 
     std::vector<std::unique_ptr<WorldSpriteClass>>  m_sprites;
@@ -361,7 +370,7 @@ private:
     Entity m_firstPersonLocalPlayer = INVALID_ENTITY;
     json   SerializeObject(Entity entity, int id);
     Entity DeserializeObject(const json& j, ID3D11Device* device,
-        ID3D11DeviceContext* deviceContext);
+        ID3D11DeviceContext* deviceContext, Entity entity = INVALID_ENTITY);
 
     json   SerializeMaterial(const MaterialClass* mat);
 

@@ -22,14 +22,22 @@
 #include "../src/Animation/MeleeActionJson.h"
 #include "../src/Animation/TwoBoneIK.h"
 #include "../NPCComponents.h"
+#include "../NpcCoverQuery.h"
+#include "../NpcTacticalDecisionSystem.h"
+#include "../CharacterBodyDebug.h"
 #include "../src/Gameplay/AI/NpcCrowdSpacing.h"
 #include "../src/Gameplay/AI/NpcCombatDecisionRules.h"
+#include "../src/Gameplay/AI/NpcEngagementPosition.h"
 #include "../src/Gameplay/AI/NpcCombatMath.h"
 #include "../src/Gameplay/AI/NpcCombatModules.h"
 #include "../src/Gameplay/AI/NpcCoverLifecycle.h"
+#include "../src/Gameplay/AI/NpcCoverProtection.h"
+#include "../src/Gameplay/AI/NpcCoverReservations.h"
+#include "../src/Gameplay/AI/NpcCoverTransitionDecision.h"
 #include "../src/Gameplay/AI/NpcSimulationStudio.h"
 #include "../src/Gameplay/Combat/WeaponFiringRules.h"
 #include "../src/Physics/PhysicsRaycast.h"
+#include <BulletCollision/CollisionDispatch/btGhostObject.h>
 
 #include <array>
 #include <atomic>
@@ -205,6 +213,98 @@ int main()
             world.removeCollisionObject(&targetBody);
             world.removeCollisionObject(&shooterBody);
         }
+        {
+            btDefaultCollisionConfiguration configuration;
+            btCollisionDispatcher dispatcher(&configuration);
+            btDbvtBroadphase broadphase;
+            btSequentialImpulseConstraintSolver solver;
+            btDiscreteDynamicsWorld world(&dispatcher, &broadphase, &solver, &configuration);
+            btBoxShape wallShape(btVector3(1.0f, 2.0f, 0.1f));
+            btCollisionObject wall;
+            wall.setCollisionShape(&wallShape);
+            wall.setCollisionFlags(btCollisionObject::CF_STATIC_OBJECT);
+            wall.setUserIndex(1);
+            btTransform pose;
+            pose.setIdentity();
+            pose.setOrigin(btVector3(0, 1.5f, 0));
+            wall.setWorldTransform(pose);
+            world.addCollisionObject(&wall);
+
+            const DirectX::XMFLOAT3 threat{1.25f, 0.0f, 3.0f};
+            const DirectX::XMFLOAT3 edge{0.60f, 0.0f, -2.0f};
+            const DirectX::XMFLOAT3 inset{0.0f, 0.0f, -2.0f};
+            const DirectX::XMFLOAT3 legacyRay{edge.x - threat.x, 0.65f, edge.z - threat.z};
+            PhysicsRaycastHit hit{};
+            PhysicsRaycast::CastRay({threat.x, 1.0f, threat.z}, legacyRay, &world,
+                std::hypot(legacyRay.x, legacyRay.y, legacyRay.z), INVALID_ENTITY, nullptr, hit);
+            Expect(hit.collisionObject == &wall &&
+                !NpcCoverProtection::IsProtected(world, threat, edge, 1.65f, 0.4f, false),
+                "a covered marker center fails when an opponent can expose it with a short peek");
+            Expect(NpcCoverProtection::IsProtected(world, threat, inset, 1.65f, 0.4f, false),
+                "a deeper position remains protected against the same three viewing angles");
+            NpcCoverProtection::Assessment remoteAssessment;
+            const auto beforeRays = NpcCoverProtection::raycastCount;
+            Expect(NpcCoverProtection::IsProtected(world, {0, 0, 3}, {0, 0, -5},
+                1.60f, 0.4f, false, &remoteAssessment),
+                "a wall protects an NPC five metres away without touching it");
+            Expect(remoteAssessment.tested[0] == 3 && remoteAssessment.blocked[0] == 3 &&
+                remoteAssessment.blocked[2] == 3 && remoteAssessment.rays.size() == 30 &&
+                NpcCoverProtection::raycastCount - beforeRays == 15,
+                "assessment reports lower body, torso, head and every protection ray");
+            wall.setCollisionFlags(0);
+            Expect(!NpcCoverProtection::IsProtected(world, {0, 0, 3}, {0, 0, -5},
+                1.60f, 0.4f, false), "a movable prop is not reliable cover");
+            wall.setCollisionFlags(btCollisionObject::CF_STATIC_OBJECT);
+            world.removeCollisionObject(&wall);
+            Expect(!NpcCoverProtection::IsProtected(world, {0, 0, 3}, {0, 0, -5},
+                1.60f, 0.4f, false), "removing geometry immediately removes protection");
+
+            btBoxShape lowWallShape(btVector3(2.0f, 0.65f, 0.1f));
+            wall.setCollisionShape(&lowWallShape);
+            pose.setOrigin(btVector3(0, 0.65f, 0));
+            wall.setWorldTransform(pose);
+            world.addCollisionObject(&wall);
+            Expect(NpcCoverProtection::IsProtected(world, threat, inset, 1.10f, 0.4f, true) &&
+                !NpcCoverProtection::IsProtected(world, threat, inset, 1.10f, 0.4f, false),
+                "a low wall may protect the crouched pose while exposing a standing NPC");
+            world.removeCollisionObject(&wall);
+
+            // Match CharacterSpawnSystem, including Bullet's retained static
+            // flag and real broadphase filters. A ray ends inside the waiting
+            // NPC's capsule, so it must never count that body as protection.
+            btCapsuleShape characterShape(0.4f, 1.4f);
+            btPairCachingGhostObject characterBody;
+            characterBody.setCollisionShape(&characterShape);
+            characterBody.setCollisionFlags(characterBody.getCollisionFlags() |
+                btCollisionObject::CF_CHARACTER_OBJECT);
+            pose.setOrigin(btVector3(0.0f, 1.1f, 0.0f));
+            characterBody.setWorldTransform(pose);
+            world.addCollisionObject(&characterBody, btBroadphaseProxy::CharacterFilter,
+                btBroadphaseProxy::DefaultFilter | btBroadphaseProxy::StaticFilter |
+                btBroadphaseProxy::KinematicFilter);
+            const DirectX::XMFLOAT3 openThreat{0.0f, 0.0f, 4.0f};
+            const DirectX::XMFLOAT3 openPosition{0.0f, 0.0f, 0.0f};
+            Expect(!NpcCoverProtection::IsProtected(
+                world, openThreat, openPosition, 1.65f, 0.4f, false),
+                "the waiting NPC's own ghost capsule does not protect an open position");
+
+            pose.setOrigin(btVector3(0.0f, 1.1f, 1.0f));
+            characterBody.setWorldTransform(pose);
+            world.updateSingleAabb(&characterBody);
+            Expect(!NpcCoverProtection::IsProtected(
+                world, openThreat, openPosition, 1.65f, 0.4f, false),
+                "another character's ghost capsule cannot substitute for a cover wall");
+
+            wall.setCollisionShape(&wallShape);
+            pose.setOrigin(btVector3(0.0f, 1.5f, 2.0f));
+            wall.setWorldTransform(pose);
+            world.addCollisionObject(&wall);
+            Expect(NpcCoverProtection::IsProtected(
+                world, openThreat, openPosition, 1.65f, 0.4f, false),
+                "real static geometry still protects a position when a character is in the ray path");
+            world.removeCollisionObject(&wall);
+            world.removeCollisionObject(&characterBody);
+        }
         NPCCombatComponent searchMemory;
         {
             NPCCombatComponent looking;
@@ -247,6 +347,58 @@ int main()
         searchMemory.ObserveVisibleTarget({ 20.0f, 2.0f, 0.0f }, 0.1f, true);
         Expect(searchMemory.EstimateSearchPosition().x == 20.0f,
             "a stationary observed target does not produce a false escape path");
+        NPCCombatComponent cornerContact;
+        cornerContact.ObserveVisibleTarget({ 3.0f, 0.0f, 5.0f }, 0.1f, false, true);
+        cornerContact.targetVisible = true;
+        cornerContact.ObserveReload(true);
+        Expect(!cornerContact.IsRecheckingContact() &&
+            cornerContact.HasObservedReloadWindow(0.2f, 0.35f) &&
+            !cornerContact.HasObservedReloadWindow(0.65f, 0.35f),
+            "an observed reload permits only a short peek including aim time");
+        cornerContact.targetVisible = false;
+        cornerContact.TickTargetObservation(0.95f);
+        Expect(cornerContact.IsRecheckingContact() &&
+            !cornerContact.HasObservedReloadWindow(0.0f, 0.0f) &&
+            cornerContact.lastKnownPosition.x == 3.0f,
+            "brief occlusion keeps the last sighting while reload memory expires");
+        cornerContact.TickTargetObservation(0.4f);
+        Expect(!cornerContact.IsRecheckingContact() && cornerContact.hasLastKnownPosition,
+            "expired contact recheck enables normal search at the last known point");
+        cornerContact.ObserveReload(true);
+        cornerContact.ObserveReload(false);
+        Expect(cornerContact.observedReloadTime == 0.0f,
+            "a visible end of reload clears the observed opportunity immediately");
+        cornerContact.SelectVisibleTarget(7);
+        cornerContact.rangedAimTime = 0.3f;
+        cornerContact.ObserveReload(true);
+        cornerContact.SelectVisibleTarget(7);
+        Expect(cornerContact.rangedAimTime > 0.0f && cornerContact.observedReloadTime > 0.0f,
+            "continuous focus retains target-specific aim and reload observation");
+        cornerContact.SelectVisibleTarget(8);
+        Expect(cornerContact.rangedAimTime == 0.0f && cornerContact.observedReloadTime == 0.0f,
+            "switching to a different visible target starts aim from zero");
+
+        NpcTacticalComponent style;
+        style.tacticalAggression = 0.60f;
+        NPCCombatComponent styleContact;
+        styleContact.targetVisible = true;
+        styleContact.ObserveVisibleTarget({ 20.0f, 0.0f, 0.0f }, 0.1f, false);
+        NpcTacticalDecisionSystem::UpdateStyle(style, {}, styleContact, 1, NpcState::Chasing);
+        style.tacticCommitTimer = 0.0f;
+        NpcTacticalDecisionSystem::UpdateStyle(style, { 4.0f, 0.0f, 0.0f },
+            styleContact, 1, NpcState::Chasing);
+        Expect(style.enemyClosingSpeed == 0.0f && style.activeStyle == NpcTacticalStyle::Balanced,
+            "the observer moving closer does not count as a stationary enemy pushing");
+        styleContact.ObserveVisibleTarget({ 19.8f, 0.0f, 0.0f }, 0.1f, true);
+        style.tacticCommitTimer = 0.0f;
+        NpcTacticalDecisionSystem::UpdateStyle(style, {}, styleContact, 1, NpcState::Chasing);
+        Expect(style.enemyClosingSpeed > 1.0f && style.activeStyle == NpcTacticalStyle::Defensive,
+            "a directly observed approaching enemy can change automatic style");
+        styleContact.targetVisible = false;
+        style.tacticCommitTimer = 0.0f;
+        NpcTacticalDecisionSystem::UpdateStyle(style, {}, styleContact, 1, NpcState::Chasing);
+        Expect(style.enemyClosingSpeed == 0.0f,
+            "last observed velocity is not treated as current pressure behind cover");
         Expect(meleeRange.ShouldHoldMeleeStance(1.49f * 1.49f, false),
             "melee pursuit enters stance at striking distance");
         meleeRange.EnterMeleeStance();
@@ -786,14 +938,31 @@ int main()
         "lost personal sight permits a new firing angle");
     Expect(NpcCombatDecisionRules::NeedsNewAngle(true, true),
         "incoming damage permits repositioning despite visible target");
-    Expect(NpcCombatDecisionRules::CanUseMovingFire(NpcState::Chasing, true),
-        "visible target can be fired on while chasing");
-    Expect(!NpcCombatDecisionRules::CanUseMovingFire(NpcState::Chasing, false),
+    CharacterMovement combatMovement{};
+    combatMovement.isMoving = true;
+    combatMovement.locomotionState = PlayerLocomotionState::Walk;
+    Expect(NpcCombatDecisionRules::CanUseMovingFire(
+            NpcState::Chasing, true, combatMovement),
+        "visible target can be fired on while walking along a chase route");
+    Expect(!NpcCombatDecisionRules::CanUseMovingFire(
+            NpcState::Chasing, false, combatMovement),
         "radio contact alone does not permit moving fire");
-    Expect(NpcCombatDecisionRules::CanUseMovingFire(NpcState::TakingCover, true),
-        "visible target can be fired on while moving between cover positions");
-    Expect(!NpcCombatDecisionRules::CanUseMovingFire(NpcState::Searching, true),
+    Expect(NpcCombatDecisionRules::CanUseMovingFire(
+            NpcState::TakingCover, true, combatMovement),
+        "visible target can be fired on during a short cover walk");
+    Expect(!NpcCombatDecisionRules::CanUseMovingFire(
+            NpcState::Searching, true, combatMovement),
         "ordinary search movement does not permit speculative fire");
+    combatMovement.locomotionState = PlayerLocomotionState::Run;
+    Expect(NpcCombatDecisionRules::IsSprinting(combatMovement) &&
+        !NpcCombatDecisionRules::CanUseMovingFire(
+            NpcState::TakingCover, true, combatMovement),
+        "sprint locomotion precludes shooting toward a visible target");
+    combatMovement.locomotionState = PlayerLocomotionState::Walk;
+    combatMovement.isRunning = true;
+    Expect(!NpcCombatDecisionRules::CanUseMovingFire(
+            NpcState::Chasing, true, combatMovement),
+        "a stale walk pose does not allow a shot while the movement is running");
 
     NpcCombatModulesComponent minimalModules;
     Expect(minimalModules.perception && minimalModules.engagement &&
@@ -807,9 +976,9 @@ int main()
     Expect(minimalModules.coverSelection && minimalModules.peekCycle &&
         minimalModules.incomingFireReaction,
         "cover preset enables the complete protected peek dependency chain");
-    Expect(!minimalModules.coverReposition && !minimalModules.dynamicCover &&
+    Expect(!minimalModules.coverReposition && minimalModules.dynamicCover &&
         !minimalModules.movingFire,
-        "cover preset keeps unrelated advanced modules disabled");
+        "cover preset enables dynamic geometry while keeping unrelated advanced modules disabled");
 
     minimalModules.ApplyPreset(NpcCombatModulePreset::FullIndividual);
     Expect(minimalModules.search && minimalModules.automaticTactics &&
@@ -817,7 +986,18 @@ int main()
         minimalModules.movingFire,
         "full individual preset enables every individual combat layer");
     Expect(!minimalModules.squadTactics,
-        "full individual preset does not silently enable the parked squad layer");
+        "full individual preset keeps squad coordination disabled");
+    const auto individualMask = minimalModules.EnabledMask();
+    minimalModules.ApplyPreset(NpcCombatModulePreset::Squad);
+    Expect(minimalModules.EnabledMask() ==
+        (individualMask | NpcCombatModuleBit(NpcCombatModule::SquadTactics)),
+        "squad and full individual presets differ only in coordination");
+    Expect(!minimalModules.pairWander && minimalModules.squadRadio,
+        "the squad preset keeps experimental joint roaming opt-in while enabling radio captions");
+    minimalModules.pairWander = true;
+    minimalModules.ApplyPreset(NpcCombatModulePreset::FullIndividual);
+    Expect(!minimalModules.pairWander && !minimalModules.squadRadio,
+        "switching back to individual clears both squad experiments");
 
     minimalModules.ApplyPreset(NpcCombatModulePreset::ManualSandbox);
     Expect(minimalModules.EnabledMask() == 0,
@@ -949,6 +1129,236 @@ int main()
         !coverLifecycle.debugForcedCoverAction,
         "clearing a forced cover removes both ownership and action markers");
 
+    Expect(NpcCoverReservations::IsLiveClaim(true, 100.0f, 100, false) &&
+        NpcCoverReservations::IsLiveClaim(true, 100.0f, INVALID_ENTITY, true),
+        "living NPCs can reserve both authored and dynamic cover");
+    Expect(!NpcCoverReservations::IsLiveClaim(false, 100.0f, 100, false) &&
+        !NpcCoverReservations::IsLiveClaim(true, 0.0f, 100, false) &&
+        !NpcCoverReservations::IsLiveClaim(true, 100.0f, INVALID_ENTITY, false),
+        "inactive, dead and unassigned NPCs do not reserve cover");
+    constexpr NpcCoverReservations::Capsule arenaCapsule{0.4f, 1.4f};
+    const DirectX::XMFLOAT3 centralCover{-2.6f, 3.0f, -1.3f};
+    Expect(NpcCoverReservations::Overlaps(
+        centralCover, arenaCapsule, {-2.0f, 3.0f, -1.3f}, arenaCapsule) &&
+        !NpcCoverReservations::Overlaps(
+            centralCover, arenaCapsule, {-1.6f, 3.0f, -1.3f}, arenaCapsule),
+        "cover and peek positions prevent overlapping capsules while allowing adjacent positions");
+    Expect(!NpcCoverReservations::Overlaps(
+        centralCover, arenaCapsule, {-2.6f, 5.5f, -1.3f}, arenaCapsule),
+        "cover reservations do not block a separate floor above");
+
+    // Контракт огневой позиции: координата фиксируется один раз, таймер
+    // обновляется видимым контактом и полностью очищается перед погоней.
+    NpcTacticalComponent engagementPosition;
+    engagementPosition.positionCommitDuration = 4.0f;
+    NpcEngagementPosition::Refresh(
+        &engagementPosition,
+        { 1.0f, 0.0f, 2.0f });
+    NpcEngagementPosition::Refresh(
+        &engagementPosition,
+        { 9.0f, 0.0f, 9.0f });
+    Expect(engagementPosition.hasEngagementAnchor &&
+        engagementPosition.engagementAnchor.x == 1.0f &&
+        engagementPosition.engagementAnchor.z == 2.0f &&
+        engagementPosition.positionCommitTimer == 4.0f,
+        "engagement refresh preserves the original anchor and renews its timer");
+    NpcEngagementPosition::Tick(&engagementPosition, 1.5f);
+    Expect(NpcEngagementPosition::ShouldHoldAfterSightLoss(
+            &engagementPosition) &&
+        std::fabs(engagementPosition.positionCommitTimer - 2.5f) < 0.0001f,
+        "engagement position survives a short loss of sight");
+    NpcEngagementPosition::Release(&engagementPosition);
+    Expect(!engagementPosition.hasEngagementAnchor &&
+        engagementPosition.positionCommitTimer == 0.0f,
+        "leaving the firing position clears its complete lifecycle");
+
+    {
+        using DirectX::XMFLOAT3;
+        const XMFLOAT3 contact{0.0f, 0.0f, 0.0f};
+        const XMFLOAT3 crossing[]{{-4.0f, 0.0f, 0.0f}, {4.0f, 0.0f, 0.0f}};
+        const XMFLOAT3 detour[]{{-4.0f, 0.0f, 0.0f}, {-4.0f, 0.0f, 3.0f},
+            {4.0f, 0.0f, 3.0f}, {4.0f, 0.0f, 0.0f}};
+        const XMFLOAT3 escape[]{{0.9f, 0.0f, 0.0f}, {2.0f, 0.0f, 0.0f}, {4.0f, 0.0f, 0.0f}};
+        const XMFLOAT3 otherFloor[]{{-4.0f, 3.0f, 0.0f}, {4.0f, 3.0f, 0.0f}};
+        Expect(AssessNpcCoverRoute(crossing, &contact).crossesContact &&
+            !AssessNpcCoverRoute(crossing, nullptr).crossesContact,
+            "cover route rejects a visible crossing without exposing hidden targets");
+        const auto walked = AssessNpcCoverRoute(detour, &contact);
+        Expect(!walked.crossesContact && std::abs(walked.length - 14.0f) < 0.001f,
+            "cover route follows Detour corners and measures the entire detour");
+        Expect(!AssessNpcCoverRoute(escape, &contact).crossesContact &&
+            !AssessNpcCoverRoute(otherFloor, &contact).crossesContact,
+            "cover route permits escape from a nearby opponent and movement on another floor");
+        NPCCombatComponent observer;
+        Expect(!observer.RecentRouteContact(),
+            "an unobserved corner supplies no enemy position to a cover query");
+        observer.ObserveVisibleTarget(contact, 0.0f, false, true);
+        observer.targetVisible = true;
+        const XMFLOAT3 walkToOpening[]{{-3.5f, 0.0f, 1.0f}, {-0.7f, 0.0f, 1.0f}};
+        Expect(AssessNpcCoverRoute(walkToOpening, observer.RecentRouteContact()).crossesContact,
+            "a safe waiting position does not legalize an opening beside a seen opponent");
+        observer.targetVisible = false;
+        observer.TickTargetObservation(1.0f);
+        Expect(AssessNpcCoverRoute(walkToOpening, observer.RecentRouteContact()).crossesContact &&
+            !AssessNpcCoverRoute(escape, observer.RecentRouteContact()).crossesContact,
+            "a brief occlusion retains the old corner but still permits an outward escape");
+        observer.TickTargetObservation(0.30f);
+        Expect(observer.hasLastKnownPosition && !observer.RecentRouteContact() &&
+            !AssessNpcCoverRoute(walkToOpening, observer.RecentRouteContact()).crossesContact,
+            "an expired personal sighting cannot keep an opening blocked during search");
+        Expect(NpcCoverRouteLengthLimit(true, 28.0f, 100.0f) == 8.0f &&
+            NpcCoverRouteLengthLimit(false, 28.0f, 100.0f) == 8.0f &&
+            NpcCoverRouteLengthLimit(true, 90.0f, 100.0f) == 8.0f,
+            "cover route length cap applies only to wounded NPCs under fire");
+    }
+
+    {
+        CharacterBodyLayout custom;
+        custom.headStart = 0.7f;
+        custom.armEnd = 0.9f;
+        custom.Normalize();
+        Expect(custom.armEnd <= custom.headStart &&
+            ClassifyHumanoidBodyHit({0.0f, 1.4f, 0.0f}, 1.8f, custom) == CharacterBodyPart::Head,
+            "editable body layout keeps boundaries ordered and changes hit classification");
+        bool zonesMatch = true;
+        for (const auto& zone : CharacterBodyZones(custom, 1.8f, 0.4f))
+        {
+            if (zone.maximum.y - zone.minimum.y < 0.001f)
+                continue;
+            const DirectX::XMFLOAT3 center{(zone.minimum.x + zone.maximum.x) * 0.5f,
+                (zone.minimum.y + zone.maximum.y) * 0.5f, 0.0f};
+            zonesMatch &= ClassifyHumanoidBodyHit(center, 1.8f, custom) == zone.part;
+        }
+        Expect(zonesMatch, "editor zone boxes match the damage classifier");
+        CharacterBodyDamage body;
+        body.ApplyDamage(CharacterBodyPart::LeftArm, 30.0f, 100.0f);
+        Expect(body.Damage(CharacterBodyPart::LeftArm) == 30.0f &&
+            body.Damage(CharacterBodyPart::RightArm) == 0.0f &&
+            body.AimDelayScale(100.0f) > 1.0f && body.MovementScale(100.0f) == 1.0f,
+            "localized arm injury changes aiming independently of movement");
+        body.ApplyDamage(CharacterBodyPart::RightLeg, 31.0f, 100.0f);
+        Expect(!body.CanSprint(100.0f) && body.MovementScale(100.0f) < 1.0f &&
+            body.NeedsProtection(100.0f),
+            "localized leg injury slows movement and changes protection needs");
+        body.ApplyDamage(CharacterBodyPart::RightLeg, 10000.0f, 100.0f);
+        Expect(body.Damage(CharacterBodyPart::RightLeg) == 55.0f &&
+            body.Severity(CharacterBodyPart::RightLeg, 100.0f) == 1.0f,
+            "body injury accumulation saturates at the per-region capacity");
+        body.ApplyDamage(CharacterBodyPart::Head, (std::numeric_limits<float>::quiet_NaN)(), 100.0f);
+        Expect(body.Damage(CharacterBodyPart::Head) == 0.0f &&
+            body.Severity(CharacterBodyPart::Unspecified, 100.0f) == 0.0f,
+            "body injury rejects nonfinite damage and invalid region queries");
+        Expect(ClassifyHumanoidBodyHit({0.0f, 1.65f, 0.0f}, 1.8f) == CharacterBodyPart::Head &&
+            ClassifyHumanoidBodyHit({0.0f, 1.0f, 0.0f}, 1.8f) == CharacterBodyPart::Torso &&
+            ClassifyHumanoidBodyHit({-0.35f, 1.0f, 0.0f}, 1.8f) == CharacterBodyPart::RightArm &&
+            ClassifyHumanoidBodyHit({0.2f, 0.3f, 0.0f}, 1.8f) == CharacterBodyPart::LeftLeg,
+            "capsule hit fallback identifies height and Kevin local side");
+        CharacterVitalsComponent impaired;
+        impaired.body.ApplyDamage(CharacterBodyPart::Torso, 30.0f, impaired.maxHealth);
+        NpcTacticalComponent assault;
+        assault.activeStyle = NpcTacticalStyle::Assault;
+        Expect(NpcTacticalDecisionSystem::EvaluateCoverRequest(assault, impaired).requested,
+            "local impairment can interrupt assault without revealing the opponent");
+    }
+
+    // Контракт перехода: хорошее укрытие A нельзя менять на худшее B только
+    // потому, что B осталось единственным кандидатом после фильтрации.
+    const auto badAlternativeUnderFire =
+        NpcCoverTransitionDecision::Evaluate(
+            5.0f,
+            12.0f,
+            16.0f,
+            true,
+            true);
+    Expect(!badAlternativeUnderFire.shouldSwitch,
+        "a protected NPC keeps good cover instead of crossing fire to a worse option");
+
+    const auto clearlyBetterAlternative =
+        NpcCoverTransitionDecision::Evaluate(
+            30.0f,
+            4.0f,
+            1.0f,
+            false,
+            true);
+    Expect(clearlyBetterAlternative.shouldSwitch,
+        "a clearly better nearby cover position may replace the current one");
+    {
+        // Mirror the candidates across the NPC-to-contact axis. Travel, range,
+        // angle, height and individual style match; only teammate proximity differs.
+        NpcTacticalComponent tactical;
+        const DirectX::XMFLOAT3 npc{0, 0, 0}, contact{0, 0, 12};
+        const DirectX::XMFLOAT3 left{-3, 0, 1}, right{3, 0, 1};
+        tactical.squadBuddy = 42;
+        tactical.squadBuddyAnchor = left;
+        const auto score = [&](NpcSquadRole role, const DirectX::XMFLOAT3& point)
+        {
+            tactical.role = role;
+            return NpcCoverQuery::ScorePosition(tactical, npc, contact, point);
+        };
+        Expect(score(NpcSquadRole::None, left) == score(NpcSquadRole::None, right) &&
+            score(NpcSquadRole::Flanker, left) > score(NpcSquadRole::Flanker, right),
+            "flanker prefers the equally accessible cover away from its support partner");
+        tactical.injuryCaution = 1.0f;
+        Expect(score(NpcSquadRole::Flanker, left) == score(NpcSquadRole::Flanker, right) &&
+            score(NpcSquadRole::Flanker, left) == score(NpcSquadRole::None, left),
+            "a severely injured flanker drops the crowding penalty from actual cover selection");
+        tactical.injuryCaution = 0.0f;
+        // Isolate the suppressor's own travel cost from pair separation.
+        tactical.underFireTime = 1.0f;
+        const auto supportPremium = [&](float travel)
+        {
+            const DirectX::XMFLOAT3 candidate{travel, 0, 0};
+            const float individual = score(NpcSquadRole::None, candidate);
+            return score(NpcSquadRole::Suppressor, candidate) - individual;
+        };
+        const float shortPremium = supportPremium(1.0f);
+        const float limit = supportPremium(4.0f);
+        Expect(shortPremium > 0.0f && shortPremium < limit && std::abs(limit - 5.6f) < 0.0001f &&
+            std::abs(supportPremium(15.0f) - limit) < 0.0001f,
+            "the suppressor's extra cover travel cost grows on short moves and is bounded on long ones");
+        tactical.underFireTime = 0.0f;
+        tactical.squadBuddyAnchor = {-30, 0, 1};
+        const float independent = score(NpcSquadRole::None, left);
+        for (NpcSquadRole role : {NpcSquadRole::Suppressor, NpcSquadRole::Flanker})
+        {
+            Expect(score(role, left) < score(role, right),
+                "both roles prefer reducing an existing large separation when covers are equivalent");
+        }
+        tactical.underFireTime = 1.0f;
+        Expect(score(NpcSquadRole::Flanker, left) == independent &&
+            score(NpcSquadRole::Flanker, right) == independent,
+            "under fire a far partner does not bias the choice of an escape cover");
+        tactical.underFireTime = 0.0f;
+        tactical.injuryCaution = 1.0f;
+        Expect(score(NpcSquadRole::Flanker, left) == score(NpcSquadRole::Flanker, right),
+            "severe injuries take precedence over restoring pair distance");
+        tactical.injuryCaution = 0.0f;
+        const DirectX::XMFLOAT3 closeContact{0, 0, 2};
+        Expect(NpcCoverQuery::ScorePosition(tactical, npc, closeContact, left) ==
+            NpcCoverQuery::ScorePosition(tactical, npc, closeContact, right),
+            "a close contact allows either retreat even when one cover increases the squad gap");
+    }
+    const auto longRouteWhenQuiet = NpcCoverTransitionDecision::Evaluate(
+        30.0f, 7.0f, 16.0f, false, true);
+    const auto sameRouteUnderFire = NpcCoverTransitionDecision::Evaluate(
+        30.0f, 7.0f, 16.0f, true, true);
+    const auto shortRouteUnderFire = NpcCoverTransitionDecision::Evaluate(
+        30.0f, 11.0f, 1.0f, true, true);
+    Expect(longRouteWhenQuiet.shouldSwitch &&
+        !sameRouteUnderFire.shouldSwitch && shortRouteUnderFire.shouldSwitch &&
+        shortRouteUnderFire.adjustedCandidateScore < sameRouteUnderFire.adjustedCandidateScore,
+        "incoming fire raises the cost of a long cover transfer without vetoing a better nearby one");
+
+    const auto replacementForInvalidCover =
+        NpcCoverTransitionDecision::Evaluate(
+            2.0f,
+            40.0f,
+            25.0f,
+            true,
+            false);
+    Expect(replacementForInvalidCover.shouldSwitch,
+        "invalid protection may be abandoned even when the replacement route is costly");
+
     Expect(NpcCombatMath::IsInsideViewCone(0.0f, 0.0f, -5.0f, 120.0f),
         "combat math accepts a target in front of the NPC");
     Expect(!NpcCombatMath::IsInsideViewCone(0.0f, 0.0f, 5.0f, 120.0f),
@@ -1013,17 +1423,17 @@ int main()
             true, true, true, NpcState::Chasing),
         "a stale peek flag cannot override locomotion during repositioning");
     Expect(NpcCombatDecisionRules::ShouldRunDuringCombat(
-            NpcState::TakingCover, false, false, 0.5f, 4.0f),
+            NpcState::TakingCover, false, 0.5f, 0.0f, 4.0f),
         "returning to protected cover uses an emergency run at short range");
     Expect(!NpcCombatDecisionRules::ShouldRunDuringCombat(
-            NpcState::TakingCover, true, true, 0.5f, 4.0f),
+            NpcState::TakingCover, true, 0.5f, 0.0f, 4.0f),
         "the short peek motion is not replaced by a run animation");
     Expect(NpcCombatDecisionRules::ShouldRunDuringCombat(
-            NpcState::Chasing, false, true, 0.5f, 4.0f),
-        "incoming fire makes a combat chase urgent");
+            NpcState::Chasing, false, 15.0f, 10.0f, 4.0f),
+        "a long remaining chase route can use sprint");
     Expect(!NpcCombatDecisionRules::ShouldRunDuringCombat(
-            NpcState::Chasing, false, false, 2.0f, 4.0f),
-        "a nearby combat adjustment remains a controlled walk");
+            NpcState::Chasing, false, 12.0f, 10.0f, 4.0f),
+        "distance to the target does not force a sprint near the firing position");
     Expect(NpcCombatDecisionRules::ShouldHoldCoverForWeapon(true, 12, 60),
         "an active reload blocks the next peek");
     Expect(NpcCombatDecisionRules::ShouldHoldCoverForWeapon(false, 0, 60),
@@ -1032,18 +1442,8 @@ int main()
         "an NPC without ammunition remains behind protection");
     Expect(NpcCombatDecisionRules::ShouldRelocateAfterFailedPeeks(2, 2),
         "repeated exposed hits compromise the current cover");
-    Expect(NpcCombatDecisionRules::PeekCyclesBeforeReposition(
-            NpcTacticalStyle::Assault) == 1,
-        "assault changes firing angle after one completed peek");
-    Expect(NpcCombatDecisionRules::PeekCyclesBeforeReposition(
-            NpcTacticalStyle::Defensive) == 3,
-        "defensive style may reuse reliable cover longer than assault");
-    Expect(NpcCombatDecisionRules::ShouldRepositionAfterPeekCycle(
-            NpcTacticalStyle::Balanced, 2, 0, 4),
-        "safe repeated peeks eventually request a new firing angle");
-    Expect(!NpcCombatDecisionRules::ShouldRepositionAfterPeekCycle(
-            NpcTacticalStyle::Defensive, 2, 0, 4),
-        "defensive NPC does not abandon cover after a single safe cycle");
+    Expect(!NpcCombatDecisionRules::ShouldRelocateAfterFailedPeeks(0, 2),
+        "productive peeks alone never trigger a cover change");
     Expect(NpcCombatDecisionRules::CanReactToIncomingFireDirection(
             false, 20.0f * 20.0f, 25.0f),
         "a nearby ordinary hit reveals only its incoming direction");
@@ -1061,6 +1461,36 @@ int main()
         "incoming fire does not force NPC to stop in the open");
     Expect(!NpcCombatDecisionRules::CanFinishFlank(true, true, false, false),
         "flanker does not settle against its teammate");
+    NpcTacticalComponent squadDestination{};
+    squadDestination.role = NpcSquadRole::Flanker;
+    squadDestination.squadBuddy = 12;
+    squadDestination.squadBuddyAnchor = {0.0f, 0.0f, 0.0f};
+    const DirectX::XMFLOAT3 knownThreat{0.0f, 0.0f, 10.0f};
+    Expect(!NpcCombatDecisionRules::AllowsSquadDestination(
+            squadDestination, {0.0f, 0.0f, 8.0f},
+            {0.0f, 0.0f, 13.0f}, knownThreat),
+        "flanker does not take a cover point behind the enemy contact");
+    Expect(!NpcCombatDecisionRules::AllowsSquadDestination(
+            squadDestination, {0.0f, 0.0f, 0.0f},
+            {12.0f, 0.0f, 8.0f}, knownThreat),
+        "flanker does not abandon its buddy for a distant flank");
+    Expect(NpcCombatDecisionRules::AllowsSquadDestination(
+            squadDestination, {0.0f, 0.0f, 8.0f},
+            {5.0f, 0.0f, 8.0f}, knownThreat),
+        "flanker can still take a nearby lateral angle");
+    Expect(!NpcCombatDecisionRules::AllowsSquadDestination(
+            squadDestination, {0.0f, 0.0f, 4.0f},
+            {0.0f, 0.0f, -2.0f}, knownThreat),
+        "flanker does not circle behind the team without incoming fire");
+    squadDestination.underFireTime = 1.0f;
+    Expect(!NpcCombatDecisionRules::AllowsSquadDestination(
+            squadDestination, {0.0f, 0.0f, 8.0f},
+            {0.0f, 0.0f, 9.0f}, knownThreat),
+        "incoming fire does not justify running closer to the known enemy");
+    Expect(NpcCombatDecisionRules::AllowsSquadDestination(
+            squadDestination, {0.0f, 0.0f, 8.0f},
+            {12.0f, 0.0f, 8.0f}, knownThreat),
+        "escaping incoming fire overrides squad spacing");
     if (failures != 0)
     {
         std::cerr << failures << " contract test(s) failed.\n";

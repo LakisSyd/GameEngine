@@ -7,6 +7,7 @@
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <ECSRegistry.h>
 #include "NPCComponents.h"
@@ -17,11 +18,16 @@
 #include "Gameplay/AI/NpcNavMeshSystem.h"
 #include "Gameplay/AI/NpcCrowdSpacing.h"
 #include "Gameplay/AI/NpcCombatDecisionRules.h"
+#include "Gameplay/AI/NpcEngagementPosition.h"
 #include "Gameplay/AI/NpcCombatModules.h"
+#include "Gameplay/AI/NpcBattleTelemetry.h"
 #include "Gameplay/AI/NpcCoverLifecycle.h"
+#include "Gameplay/AI/NpcCoverTransitionDecision.h"
+#include "Gameplay/AI/NpcCoverProtection.h"
 #include "Gameplay/Repair/RepairComponent.h"
 #include "Gameplay/Repair/RepairSystem.h"
 #include "AnimationComponent.h"
+#include "PhysicsWorld.h"
 #include "JobSystem.h"
 #include "Gameplay/Combat/WeaponComponent.h"
 #include "Gameplay/Combat/WeaponSystem.h"
@@ -283,8 +289,16 @@ public:
                 // Переносим удобные AI-настройки в общий CharacterMovement. Дальше
                 // один и тот же controller/facing/animation pipeline работает и
                 // для игрока, и для NPC.
-                movement->moveSpeed = (std::max)(0.0f, npcMovement->speed);
-                movement->runSpeed = (std::max)(movement->moveSpeed, npcMovement->runSpeed);
+                const auto* injuryVitals = registry.GetComponent<CharacterVitalsComponent>(npc);
+                const float injurySpeed = injuryVitals
+                    ? injuryVitals->body.MovementScale(injuryVitals->maxHealth) : 1.0f;
+                NPCMovementComponent effectiveMovement = *npcMovement;
+                if (injuryVitals && !injuryVitals->body.CanSprint(injuryVitals->maxHealth))
+                    effectiveMovement.allowRunning = false;
+                // Apply impairment to the frame's effective speeds. The editor's
+                // original movement settings remain the baseline on every tick.
+                movement->moveSpeed = (std::max)(0.0f, npcMovement->speed) * injurySpeed;
+                movement->runSpeed = (std::max)(movement->moveSpeed, npcMovement->runSpeed * injurySpeed);
                 // Если модель умеет анимации, но компонент ещё не добавлен,
                 // создаём его. Конкретные названия Idle/Walk/Run клипов задаются
                 // в Animation Bindings инспектора.
@@ -307,7 +321,7 @@ public:
                 // Сначала выдаём желаемое движение/ремонт, затем независимо
                 // проверяем, действительно ли физический controller продвинулся.
                 brain.portalCollisionBypassRequestedThisFrame = false;
-                UpdateNpc(registry, npc, brain, transform, *movement, *npcMovement, deltaTime, jobs);
+                UpdateNpc(registry, npc, brain, transform, *movement, effectiveMovement, deltaTime, jobs);
                 // Разводим не только конечные позиции, но и движущиеся капсулы.
                 // Transform не телепортируем: корректировку выполняет физика.
                 if (!brain.command.IsActive())
@@ -412,8 +426,50 @@ private:
         // обратно к пробоине посреди debug-команды.
         if (brain.command.IsActive())
         {
+            if (auto* tactical = registry.GetComponent<NpcTacticalComponent>(npc))
+                tactical->coverSeparationActive = false;
             UpdateManualCommand(registry, npc, brain, transform, movement, npcMovement, deltaTime, jobs);
             return;
+        }
+
+        // Временная точка не считается укрытием и не включает peek. Она нужна
+        // только после отказа от всех путей через видимого противника. Исполняем
+        // её до обычного switch, иначе Attacking вернёт NPC на место каждый тик.
+        if (auto* tactical = registry.GetComponent<NpcTacticalComponent>(npc);
+            tactical && tactical->coverSeparationActive)
+        {
+            auto* combat = registry.GetComponent<NPCCombatComponent>(npc);
+            if (!combat || !combat->hasLastKnownPosition ||
+                combat->targetEntity == INVALID_ENTITY)
+            {
+                tactical->coverSeparationActive = false;
+                NpcNavMeshSystem::InvalidatePath(npc);
+            }
+            else
+            {
+                NPCMovementComponent escapeMovement = npcMovement;
+                escapeMovement.allowRunning = npcMovement.allowRunning &&
+                    tactical->underFireTime > 0.0f;
+                if (escapeMovement.allowRunning)
+                    escapeMovement.runWhenFartherThan = 0.0f;
+                brain.state = NpcState::Chasing;
+                brain.status = "Разрываю контакт перед новым поиском укрытия";
+                const NavigationResult result = NavigateTo(registry, npc, brain,
+                    transform, movement, escapeMovement,
+                    tactical->coverSeparationTarget,
+                    FindContainingRoom(registry, tactical->coverSeparationTarget),
+                    0.6f, NpcState::Chasing, deltaTime);
+                if (result != NavigationResult::Moving)
+                {
+                    tactical->coverSeparationActive = false;
+                    tactical->decisionTimer = 0.0f;
+                    brain.state = combat->targetVisible
+                        ? NpcState::Attacking : NpcState::Searching;
+                    StopMovement(movement);
+                    NpcNavMeshSystem::InvalidatePath(npc);
+                }
+                return;
+            }
         }
 
         // После завершённого поиска старое состояние Attacking/Searching могло
@@ -520,11 +576,15 @@ private:
                         transform,
                         movement,
                         searchMovement,
-                        deltaTime);
+                        deltaTime,
+                        preContactTactical);
                     brain.wanderRadius = ordinaryWanderRadius;
-                    brain.status = movement.isMoving
-                        ? "Боевой патруль: ищу первый визуальный контакт"
-                        : "Боевой патруль: осматриваю окружение";
+                    if (brain.pairWanderBuddy != INVALID_ENTITY && movement.isMoving)
+                        brain.status = "Иду к точке парного патруля";
+                    else
+                        brain.status = movement.isMoving
+                            ? "Боевой патруль: ищу первый визуальный контакт"
+                            : "Боевой патруль: осматриваю окружение";
                 }
                 else
                 {
@@ -567,31 +627,52 @@ private:
             }
             else
             {
-                // Путь к защищённой точке — аварийный рывок. Нолевой
-                // порог включает runSpeed сразу, а не лишь за 8 метров.
-                tacticalMovement.allowRunning = npcMovement.allowRunning;
+                // Only the transfer to a new reservation is optional. Returning
+                // from an exposed peek keeps its original emergency pace.
+                const bool armedAdvance = tactical->travellingToAssignedCover &&
+                    ChooseArmedAdvance(registry, npc, *combat, *tactical, transform.position);
+                tacticalMovement.allowRunning = npcMovement.allowRunning && !armedAdvance;
+                if (armedAdvance && npcMovement.allowRunning)
+                    movement.moveSpeed = (movement.moveSpeed + movement.runSpeed) * 0.5f;
                 tacticalMovement.runWhenFartherThan = 0.0f;
             }
             const Entity room = FindContainingRoom(registry, tactical->moveTarget);
+            // Общий радиус прибытия позволял остановиться у края стены. В
+            // защищённой фазе подходим ближе к проверенной точке укрытия.
+            const float arrivalDistance = tactical->movingToPeek
+                ? npcMovement.arrivalDistance : (std::min)(npcMovement.arrivalDistance, 0.18f);
             const NavigationResult result = NavigateTo(registry, npc, brain,
                 transform, movement, tacticalMovement, tactical->moveTarget,
-                room, npcMovement.arrivalDistance, NpcState::TakingCover, deltaTime);
+                room, arrivalDistance, NpcState::TakingCover, deltaTime);
             if (result == NavigationResult::Arrived)
             {
+                const bool firstArrival = tactical->travellingToAssignedCover;
+                tactical->travellingToAssignedCover = false;
                 StopMovement(movement);
                 if (tactical->movingToPeek)
                 {
                     tactical->wantsPeek = false;
                     tactical->isPeeking = true;
-                    tactical->peekState = NpcTacticalComponent::PeekSide::left;
+                    // Kevin faces local -Z, with the authored right peek moving toward -X.
+                    const float forwardX = combat->lastKnownPosition.x - tactical->peekPosition.x;
+                    const float forwardZ = combat->lastKnownPosition.z - tactical->peekPosition.z;
+                    const float offsetX = tactical->peekPosition.x - tactical->coverPosition.x;
+                    const float offsetZ = tactical->peekPosition.z - tactical->coverPosition.z;
+                    const float rightOffset = offsetX * forwardZ - offsetZ * forwardX;
+                    tactical->peekState = !tactical->debugForcedCoverAction && rightOffset > 0.0f
+                        ? NpcTacticalComponent::PeekSide::right
+                        : NpcTacticalComponent::PeekSide::left;
                     tactical->exposed = true;
                     tactical->crouched = false;
                     // Окно огня включает время прицеливания и короткую очередь.
                     // exposeDuration больше не перекрывается одинаковой для
                     // всех константой: стили действительно получают разный ритм.
+                    const auto* peekVitals = registry.GetComponent<CharacterVitalsComponent>(npc);
+                    const float peekAimScale = peekVitals
+                        ? peekVitals->body.AimDelayScale(peekVitals->maxHealth) : 1.0f;
                     tactical->phaseTimer = (std::max)(
                         0.35f,
-                        combat->rangedAimDelay + tactical->exposeDuration);
+                        combat->rangedAimDelay * peekAimScale + tactical->exposeDuration);
                     tactical->status = "Exposed: firing from cover edge";
                     brain.state = NpcState::Attacking;
                 }
@@ -602,14 +683,23 @@ private:
                     tactical->peekState = NpcTacticalComponent::PeekSide::none;
                     tactical->exposed = false;
                     tactical->crouched = tactical->coverUsesCrouch;
+                    tactical->coverValidationCooldown = 0.0f;
+                    // Begin the protection grace at the reached position, not
+                    // from checks made while walking toward the reservation.
+                    tactical->coverValidationFailureTime = 0.0f;
                     // Небольшое детерминированное смещение не даёт двум NPC
                     // синхронно повторять один и тот же peek-цикл.
                     const float cadenceOffset = 0.15f * static_cast<float>(
                         (static_cast<unsigned int>(npc) +
                             static_cast<unsigned int>(tactical->completedPeekCount)) % 3u);
-                    tactical->phaseTimer = (std::max)(
-                        0.1f,
-                        tactical->hideDuration + cadenceOffset);
+                    // A visible opponent is already a reason to use the newly
+                    // reached cover. The full hide cadence belongs to returns
+                    // after a peek, not the first arrival from an exposed route.
+                    const bool readyForFirstPeek = firstArrival &&
+                        (combat->targetVisible || combat->IsRecheckingContact());
+                    tactical->phaseTimer = readyForFirstPeek
+                        ? (tactical->underFireTime > 0.0f ? 0.65f : 0.15f)
+                        : (std::max)(0.1f, tactical->hideDuration + cadenceOffset);
                     tactical->status = "Protected: waiting for next peek";
                     brain.state = NpcState::InCover;
                 }
@@ -650,8 +740,10 @@ private:
             }
             // Корпус следит за последней известной точкой: будущая crouch/lean
             // анимация получит уже правильное направление персонажа.
-            const float dx = combat->lastKnownPosition.x - transform.position.x;
-            const float dz = combat->lastKnownPosition.z - transform.position.z;
+            const auto& attention = combat->IsRecheckingContact()
+                ? combat->visibleAimPoint : combat->lastKnownPosition;
+            const float dx = attention.x - transform.position.x;
+            const float dz = attention.z - transform.position.z;
             if (dx*dx + dz*dz > 0.001f)
             {
                 const float targetYaw = std::atan2(dx, dz) + DirectX::XM_PI;
@@ -730,6 +822,15 @@ private:
                 break;
             }
 
+            // Короткое исчезновение у края стены оставляет внимание на месте.
+            // Новая погоня или поисковый маршрут появятся после подтверждения
+            // контакта или истечения окна наблюдения.
+            if (combat->IsRecheckingContact())
+            {
+                StopMovement(movement);
+                brain.status = "Проверяю последнее место контакта";
+                break;
+            }
 
             const Entity targetRoom =
                 FindContainingRoom(registry, combat->lastKnownPosition);
@@ -800,20 +901,6 @@ private:
             const float combatRunDistance = (std::min)(
                 npcMovement.runWhenFartherThan,
                 4.0f);
-            const bool runDuringChase = npcMovement.allowRunning &&
-                (!hasRangedWeapon ||
-                    NpcCombatDecisionRules::ShouldRunDuringCombat(
-                        NpcState::Chasing,
-                        false,
-                        chaseTactical && chaseTactical->underFireTime > 0.0f,
-                        chaseDistance,
-                        combatRunDistance));
-            // В бою NPC бежит уже на средней дистанции, а под
-            // огнём — на любом ненулевом участке. Около самой цели
-            // он снова переходит на шаг, чтобы не проскочить точку.
-            chaseMovement.allowRunning = runDuringChase;
-            if (runDuringChase)
-                chaseMovement.runWhenFartherThan = 0.0f;
             // Стрелок без подходящего обхода останавливается на дистанции и
             // начинает поиск. Вплотную к памяти цели бегут только безоружные.
             // Стрелок не обязан подходить на максимальную дальность оружия.
@@ -823,12 +910,44 @@ private:
                 ? (std::max)(3.0f, (std::min)(
                     chaseTactical->preferredRange, engagementRange))
                 : engagementRange;
+            // The support role waits for its partner when a pursuit would
+            // leave it alone near the last observed opponent. It can still
+            // fire on personal visual contact or seek safety under fire.
+            if (chaseTactical && chaseTactical->role == NpcSquadRole::Suppressor &&
+                chaseTactical->squadBuddy != INVALID_ENTITY &&
+                chaseDistance > preferredFireRange &&
+                !combat->targetVisible && chaseTactical->underFireTime <= 0.0f &&
+                NpcCombatMath::HorizontalDistanceSquared(
+                    transform.position, chaseTactical->squadBuddyAnchor) > 100.0f)
+            {
+                StopMovement(movement);
+                brain.status = "Ожидаю напарника и наблюдаю последний контакт";
+                NpcNavMeshSystem::InvalidatePath(npc);
+                break;
+            }
             const float holdDistance = (std::max)(
                 3.0f,
                 preferredFireRange - 0.75f);
             const float arrivalRange = flanking ? npcMovement.arrivalDistance :
                 hasRangedWeapon ? holdDistance :
                 combat->targetVisible ? engagementRange : npcMovement.arrivalDistance;
+            // Sprint only when there is enough pursuit left after allowing for
+            // the firing distance. Keep shooting available on the final steps.
+            const bool runDuringChase = npcMovement.allowRunning &&
+                (!hasRangedWeapon ||
+                    NpcCombatDecisionRules::ShouldRunDuringCombat(
+                        NpcState::Chasing,
+                        false,
+                        chaseDistance,
+                        arrivalRange,
+                        combatRunDistance));
+            const bool armedAdvance = runDuringChase && hasRangedWeapon && chaseTactical &&
+                ChooseArmedAdvance(registry, npc, *combat, *chaseTactical, transform.position);
+            chaseMovement.allowRunning = runDuringChase && !armedAdvance;
+            if (armedAdvance)
+                movement.moveSpeed = (movement.moveSpeed + movement.runSpeed) * 0.5f;
+            if (chaseMovement.allowRunning)
+                chaseMovement.runWhenFartherThan = 0.0f;
             const NavigationResult result = NavigateTo(
 				registry, npc, brain, transform, movement, chaseMovement,
                 chaseTarget, flanking ? FindContainingRoom(registry, chaseTarget) : targetRoom,
@@ -928,13 +1047,7 @@ private:
                 !registry.IsAlive(combat->targetEntity))
             {
                 if (combat)
-                {
-                    combat->targetEntity = INVALID_ENTITY;
-                    combat->targetVisible = false;
-                    combat->hasLastKnownPosition = false;
-                    combat->investigatingPrediction = false;
-                    combat->searchPlanReady = false;
-                }
+                    ForgetLostCombatTarget(*combat, searchTactical);
                 brain.state = NpcState::Idle;
                 break;
             }
@@ -956,6 +1069,12 @@ private:
                 {
                     brain.state = NpcState::Idle;
                 }
+                break;
+            }
+
+            if (combat->IsRecheckingContact())
+            {
+                brain.status = "Проверяю последнее место контакта";
                 break;
             }
 
@@ -1070,6 +1189,11 @@ private:
                                 candidate,
                                 reachable))
                             continue;
+                        if (searchTactical &&
+                            !NpcCombatDecisionRules::AllowsSquadDestination(
+                                *searchTactical, transform.position, reachable,
+                                combat->lastKnownPosition))
+                            continue;
                         const float x = reachable.x - transform.position.x;
                         const float z = reachable.z - transform.position.z;
                         const float progress =
@@ -1103,6 +1227,21 @@ private:
             // Групповой координатор временно отключён, поэтому каждый NPC сам
             // исследует рассчитанную точку поиска. Раньше этот участок отменял
             // индивидуальный маршрут стрелка в ожидании приказа отряда.
+            if (combat->investigatingPrediction)
+            {
+                // Напарник мог сменить позицию после назначения поиска.
+                // Старый приказ не должен увести бойца одного за дальний угол.
+                if (searchTactical &&
+                    !NpcCombatDecisionRules::AllowsSquadDestination(
+                        *searchTactical, transform.position,
+                        combat->searchDestination, combat->lastKnownPosition))
+                {
+                    combat->investigatingPrediction = false;
+                    searchTactical->searchingSector = false;
+                    NpcNavMeshSystem::InvalidatePath(npc);
+                    StopMovement(movement);
+                }
+            }
             if (combat->investigatingPrediction)
             {
                 // Предположение проверяем обычной ходьбой через общий маршрут.
@@ -1202,6 +1341,10 @@ private:
                         {
                             continue;
                         }
+                        if (!NpcCombatDecisionRules::AllowsSquadDestination(
+                                *searchTactical, transform.position, reachableSector,
+                                combat->lastKnownPosition))
+                            continue;
 
                         const float moveDx =
                             reachableSector.x - transform.position.x;
@@ -1272,6 +1415,7 @@ private:
         }
         case NpcState::Attacking:
         {
+            auto* tactical = registry.GetComponent<NpcTacticalComponent>(npc);
             auto* combat =
                 registry.GetComponent<NPCCombatComponent>(npc);
             const auto* combatModules =
@@ -1290,6 +1434,7 @@ private:
             // запрещённую атаку через кадр после выключения checkbox.
             if (!engagementEnabled)
             {
+                NpcEngagementPosition::Release(tactical);
                 StopMovement(movement);
                 if (combat && combat->targetVisible && pursuitEnabled)
                     brain.state = NpcState::Chasing;
@@ -1313,25 +1458,44 @@ private:
                 combat->targetEntity == INVALID_ENTITY ||
                 !registry.IsAlive(combat->targetEntity))
             {
+                NpcEngagementPosition::Release(tactical);
                 brain.state = NpcState::Idle;
                 StopMovement(movement);
                 break;
             }
 
+            // Краткая потеря видимости не является приказом к погоне.
+            // Пока действует фиксация, NPC остаётся в Attacking, полностью
+            // останавливает нижнюю часть тела и ждёт восстановления контакта.
             if (!combat->targetVisible)
             {
-				StopMovement(movement);
-				if (pursuitEnabled)
-				    brain.state = NpcState::Chasing;
-				else if (searchEnabled)
-				    brain.state = NpcState::Searching;
-				else
-				{
-				    ForgetLostCombatTarget(*combat,
-				        registry.GetComponent<NpcTacticalComponent>(npc));
-				    brain.state = NpcState::Idle;
-				}
-				break;
+                const bool holdEngagementPosition =
+                    NpcEngagementPosition::ShouldHoldAfterSightLoss(tactical);
+
+                if (holdEngagementPosition || combat->IsRecheckingContact())
+                {
+                    StopMovement(movement);
+                    combat->rangedAimTime = 0.0f;
+                    brain.status =
+                        "Удерживаю позицию после краткой потери контакта";
+                    break;
+                }
+
+                // Удержание закончилось; теперь NPC либо начинает поиск по памяти,
+               // либо забывает цель, если модуль поиска выключен.
+                NpcEngagementPosition::Release(tactical);
+                StopMovement(movement);
+
+                if (searchEnabled)
+                {
+                    brain.state = NpcState::Searching;
+                }
+                else
+                {
+                    ForgetLostCombatTarget(*combat, tactical);
+                    brain.state = NpcState::Idle;
+                }
+                break;
             }
 
             auto* targetTransform =
@@ -1339,6 +1503,7 @@ private:
 
             if (!targetTransform)
             {
+                NpcEngagementPosition::Release(tactical);
                 combat->targetEntity = INVALID_ENTITY;
                 brain.state = NpcState::Idle;
                 StopMovement(movement);
@@ -1367,6 +1532,7 @@ private:
             if (unarmed ? !combat->ShouldHoldMeleeStance(distanceSquared, true)
                         : distanceSquared > shootingRange * shootingRange)
             {
+                NpcEngagementPosition::Release(tactical);
                 StopMovement(movement);
                 if (pursuitEnabled)
                 {
@@ -1381,8 +1547,9 @@ private:
                 break;
             }
 
-            // Stop before facing/attack checks so animation sees an idle lower
-            // body immediately on the frame the NPC enters striking distance.
+            // Останавливаемся до проверки поворота и атаки. Тогда уже в первом
+            // кадре огневой позиции нижняя часть тела получает Idle, а не
+            // продолжает проигрывать Walk/Run по инерции прошлого состояния.
             StopMovement(movement);
 
             const float targetYaw =
@@ -1805,6 +1972,8 @@ private:
 
     // Общий исполнитель ремонта пробоины и оборудования: проверяет цель,
     // находит точку работы, доводит NPC и передаёт прогресс в RepairSystem.
+    // Ручной и автоматический ремонт используют одну проверку рабочей зоны
+    // и одну операцию прогресса. Способ назначения влияет на завершение.
     static void UpdateRepairTask(
         ECSRegistry& registry,
         Entity npc,
@@ -2203,6 +2372,263 @@ private:
     }
     
 
+    // Оба участника должны свободно искать первый контакт. Бронь укрытия,
+    // ручной маршрут, авторский патруль или личная память оставляют владельцу
+    // обычное поведение. В больших группах участвуют только взаимные напарники.
+    static Entity ContactWanderBuddy(ECSRegistry& registry, Entity npc,
+        const NpcBrainComponent& brain, const NpcTacticalComponent* tactical)
+    {
+        if (!tactical || tactical->squadBuddy == INVALID_ENTITY)
+            return INVALID_ENTITY;
+        const Entity buddy = tactical->squadBuddy;
+        const auto* modules = registry.GetComponent<NpcCombatModulesComponent>(npc);
+        const auto* otherModules = registry.GetComponent<NpcCombatModulesComponent>(buddy);
+        const auto* otherTactical = registry.GetComponent<NpcTacticalComponent>(buddy);
+        const auto* otherBrain = registry.GetComponent<NpcBrainComponent>(buddy);
+        const auto* otherCombat = registry.GetComponent<NPCCombatComponent>(buddy);
+        const auto* patrol = registry.GetComponent<NpcPatrolComponent>(buddy);
+        if (!modules || !modules->pairWander || !otherModules || !otherModules->pairWander ||
+            !otherTactical || otherTactical->squadBuddy != npc ||
+            tactical->reservedCover != INVALID_ENTITY || tactical->dynamicCoverActive ||
+            otherTactical->reservedCover != INVALID_ENTITY || otherTactical->dynamicCoverActive || !otherBrain ||
+            otherBrain->command.IsActive() || otherBrain->currentRoom != brain.currentRoom ||
+            (otherBrain->state != NpcState::Idle && otherBrain->state != NpcState::Wandering) ||
+            !otherCombat || !otherCombat->wanderUntilContact || otherCombat->hasLastKnownPosition ||
+            otherCombat->targetEntity != INVALID_ENTITY || (patrol && patrol->enabled))
+            return INVALID_ENTITY;
+        return buddy;
+    }
+
+    // Навигация ведёт к выбранной точке до завершения маршрута. При сборе пары
+    // или следовании за ведущим проверяем до трёх смещений. Ведущий после
+    // сбора использует обычный выбор точки исследования комнаты или арены.
+    static bool PickPairWanderTarget(ECSRegistry& registry, Entity npc, Entity buddy,
+        NpcBrainComponent& brain, const DirectX::XMFLOAT3& position, bool leads)
+    {
+        const auto* otherTransform = registry.GetComponent<TransformComponent>(buddy);
+        if (!otherTransform)
+            return false;
+        const auto& other = otherTransform->position;
+        const auto& otherBrain = *registry.GetComponent<NpcBrainComponent>(buddy);
+        const float gap = HorizontalDistance(position, other);
+        const bool followWaypoint = !leads && otherBrain.wanderTargetValid &&
+            otherBrain.pairWanderBuddy == npc;
+        const bool regroup = gap > 8.0f && !followWaypoint;
+        const float sideX = gap > 0.01f ? (position.x - other.x) / gap : (npc < buddy ? 1.0f : -1.0f);
+        const float sideZ = gap > 0.01f ? (position.z - other.z) / gap : 0.0f;
+        DirectX::XMFLOAT3 center = position;
+        if (regroup)
+            center = {(position.x + other.x) * 0.5f, position.y, (position.z + other.z) * 0.5f};
+        else if (!leads)
+            center = followWaypoint ? otherBrain.wanderTarget : other;
+        else
+            // Once reunited, let the leader explore the normal room/patrol
+            // radius. Short random hops kept the pair circling its spawn.
+            center = PickWanderTarget(registry, brain, position);
+
+        const bool ownExploration = leads && !regroup;
+        const int attempts = ownExploration ? 1 : 3;
+        for (int attempt = 0; attempt < attempts; ++attempt)
+        {
+            DirectX::XMFLOAT3 candidate = center;
+            if (!ownExploration)
+            {
+                const float angle = Random01(brain) * DirectX::XM_2PI;
+                candidate = {center.x + sideX * 2.0f + std::cos(angle) * 0.6f,
+                    position.y, center.z + sideZ * 2.0f + std::sin(angle) * 0.6f};
+            }
+            const float distance = HorizontalDistance(position, candidate);
+            if (distance > brain.wanderRadius)
+            {
+                const float scale = brain.wanderRadius / distance;
+                candidate.x = position.x + (candidate.x - position.x) * scale;
+                candidate.z = position.z + (candidate.z - position.z) * scale;
+            }
+            DirectX::XMFLOAT3 reachable{};
+            if (!NpcNavMeshSystem::FindReachablePoint(registry, brain.currentRoom, position, candidate, reachable) ||
+                HorizontalDistance(candidate, reachable) > 0.8f ||
+                (ownExploration && HorizontalDistance(position, reachable) < 0.65f) ||
+                HorizontalDistance(position, reachable) > brain.wanderRadius + 0.05f ||
+                HorizontalDistance(other, reachable) < 1.0f ||
+                (!leads && !regroup && HorizontalDistance(center, reachable) < 1.0f))
+                continue;
+
+            brain.wanderTarget = reachable;
+            brain.pairWanderBuddy = buddy;
+            return true;
+        }
+        return false;
+    }
+
+    // Сообщение напарника не раскрывает скрытого врага, но даёт причину
+    // прервать случайный патруль. Держим одну достижимую точку до прибытия,
+    // чтобы каждое новое положение флангера не разворачивало маршрут.
+    static bool SupportEngagedBuddy(ECSRegistry& registry, Entity npc,
+        NpcBrainComponent& brain, const TransformComponent& transform,
+        CharacterMovement& movement, const NPCMovementComponent& npcMovement,
+        float deltaTime, const NpcTacticalComponent* tactical)
+    {
+        const bool reported = tactical &&
+            tactical->role == NpcSquadRole::Suppressor &&
+            tactical->squadBuddy != INVALID_ENTITY &&
+            tactical->squadHintSource == tactical->squadBuddy &&
+            tactical->squadHintTime > 0.0f;
+        const auto* buddyCombat = tactical && tactical->squadBuddy != INVALID_ENTITY
+            ? registry.GetComponent<NPCCombatComponent>(tactical->squadBuddy)
+            : nullptr;
+        const auto* buddyBrain = tactical && tactical->squadBuddy != INVALID_ENTITY
+            ? registry.GetComponent<NpcBrainComponent>(tactical->squadBuddy)
+            : nullptr;
+        const bool buddyStillFighting = buddyCombat && buddyBrain &&
+            buddyCombat->hasLastKnownPosition &&
+            buddyBrain->state != NpcState::Idle &&
+            buddyBrain->state != NpcState::Wandering;
+        // Истёкшее сообщение теряет точность, но не отменяет помощь бойцу,
+        // который всё ещё ведёт бой. Новых координат врага от него не читаем.
+        if (!reported && !(brain.squadAssistActive && buddyStillFighting))
+        {
+            if (brain.squadAssistActive)
+            {
+                brain.squadAssistActive = false;
+                brain.wanderTargetValid = false;
+                brain.squadAssistRetryTime = 0.0f;
+                NpcNavMeshSystem::InvalidatePath(npc);
+            }
+            return false;
+        }
+        const auto* buddy = registry.GetComponent<TransformComponent>(tactical->squadBuddy);
+        if (!buddy)
+            return false;
+        const DirectX::XMFLOAT3 contact = reported
+            ? tactical->squadHintPosition : brain.squadAssistContact;
+        const auto clearView = [&](const DirectX::XMFLOAT3& point)
+        {
+            auto* world = PhysicsWorld::Get().GetWorld();
+            if (!world)
+                return false;
+            const btVector3 from(point.x, point.y + 1.45f, point.z);
+            const btVector3 to(contact.x, contact.y + 1.45f, contact.z);
+            NpcCoverProtection::GeometryRay ray(from, to);
+            world->rayTest(from, to, ray);
+            return !ray.hasHit();
+        };
+        const float gap = HorizontalDistance(transform.position, buddy->position);
+        if (gap < 0.1f || (gap <= 8.0f && clearView(transform.position)))
+        {
+            brain.squadAssistActive = true;
+            brain.wanderTargetValid = false;
+            brain.status = "Поддержка: рядом с напарником, наблюдаю контакт";
+            StopMovement(movement);
+            return true;
+        }
+
+        const float towardX = (transform.position.x - buddy->position.x) / gap;
+        const float towardZ = (transform.position.z - buddy->position.z) / gap;
+        const float sideX = -towardZ;
+        const float sideZ = towardX;
+        brain.squadAssistRetryTime = (std::max)(0.0f,
+            brain.squadAssistRetryTime - deltaTime);
+        if (!brain.wanderTargetValid && brain.squadAssistRetryTime > 0.0f)
+        {
+            brain.status = "Поддержка: проверяю другой безопасный путь";
+            StopMovement(movement);
+            return true;
+        }
+        if (!brain.squadAssistActive || !brain.wanderTargetValid ||
+            HorizontalDistance(buddy->position, brain.squadAssistBuddyAnchor) > 3.0f ||
+            HorizontalDistance(contact, brain.squadAssistContact) > 2.0f)
+        {
+            bool found = false;
+            float bestScore = (std::numeric_limits<float>::max)();
+            DirectX::XMFLOAT3 bestPosition{};
+            for (const float standoff : {4.0f, 6.0f, 8.0f})
+            {
+                for (const float lateral : {0.0f, -3.0f, 3.0f, -5.0f, 5.0f})
+                {
+                    const DirectX::XMFLOAT3 candidate{
+                        buddy->position.x + towardX * standoff + sideX * lateral,
+                        transform.position.y,
+                        buddy->position.z + towardZ * standoff + sideZ * lateral};
+                    if (NpcCombatMath::HorizontalDistanceSquared(candidate, contact) <
+                        5.5f * 5.5f)
+                        continue;
+                    DirectX::XMFLOAT3 reachable{};
+                    std::vector<DirectX::XMFLOAT3> route;
+                    if (!NpcNavMeshSystem::FindReachablePoint(registry, brain.currentRoom,
+                            transform.position, candidate, reachable, &route) ||
+                        HorizontalDistance(candidate, reachable) > 1.0f ||
+                        AssessNpcCoverRoute(route, &contact).crossesContact ||
+                        HorizontalDistance(reachable, transform.position) < 1.5f)
+                        continue;
+                    const bool hasView = clearView(reachable);
+                    const float nextGap = HorizontalDistance(reachable, buddy->position);
+                    if (nextGap > gap - 1.5f &&
+                        !(gap <= 8.0f && nextGap <= 8.0f && hasView))
+                        continue;
+                    const float score = AssessNpcCoverRoute(route, nullptr).length +
+                        (hasView ? -20.0f : 0.0f) +
+                        standoff * 0.2f + std::abs(lateral) * 0.1f;
+                    if (score >= bestScore)
+                        continue;
+                    bestScore = score;
+                    bestPosition = reachable;
+                    found = true;
+                }
+            }
+            if (found)
+            {
+                brain.wanderTarget = bestPosition;
+                brain.wanderTargetValid = true;
+                brain.squadAssistActive = true;
+                brain.squadAssistContact = contact;
+                brain.squadAssistBuddyAnchor = buddy->position;
+                brain.pairWanderBuddy = INVALID_ENTITY;
+                brain.wanderPauseTimer = 0.0f;
+                brain.squadAssistRetryTime = 0.0f;
+                brain.routeDirty = true;
+                NpcNavMeshSystem::InvalidatePath(npc);
+                if (NpcBattleTelemetry::active)
+                    NpcBattleTelemetry::RecordDecision({npc, brain.state,
+                        "squad_assist", "approach_buddy",
+                        "A partner reported personal contact and a safe route closes the gap",
+                        "Reach support distance without crossing the reported contact",
+                        "route_committed", "route_check",
+                        {{"approach_buddy", true}, {"keep_wandering", false}}});
+            }
+            if (!found)
+            {
+                brain.squadAssistActive = true;
+                brain.squadAssistContact = contact;
+                brain.wanderTargetValid = false;
+                brain.squadAssistRetryTime = 0.5f;
+                brain.status = "Поддержка: безопасный путь пока не найден";
+                StopMovement(movement);
+                return true;
+            }
+        }
+        NPCMovementComponent assistMovement = npcMovement;
+        // Бежим только по проверенному маршруту, если не подавлены и достаточно
+        // далеки. Приближаясь к бою, переходим на шаг с готовым оружием.
+        assistMovement.allowRunning = npcMovement.allowRunning &&
+            tactical->underFireTime <= 0.0f && tactical->injuryCaution < 0.5f &&
+            gap > 8.0f;
+        if (assistMovement.allowRunning)
+            assistMovement.runWhenFartherThan = 0.0f;
+        const NavigationResult result = NavigateTo(registry, npc, brain,
+            transform, movement, assistMovement, brain.wanderTarget,
+            FindContainingRoom(registry, brain.wanderTarget), 1.0f,
+            NpcState::Wandering, deltaTime);
+        brain.status = assistMovement.allowRunning
+            ? "Поддержка: быстро сближаюсь по безопасному пути"
+            : "Поддержка: подхожу к напарнику с оружием";
+        if (result != NavigationResult::Moving)
+        {
+            brain.wanderTargetValid = false;
+            StopMovement(movement);
+        }
+        return true;
+    }
+
     // Поддерживает бесконечное брожение: выбирает достижимую случайную точку,
     // идёт к ней, ждёт и повторяет цикл.
     static void UpdateWander(
@@ -2212,9 +2638,24 @@ private:
         const TransformComponent& transform,
         CharacterMovement& movement,
         const NPCMovementComponent& npcMovement,
-        float deltaTime)
+        float deltaTime,
+        const NpcTacticalComponent* contactTactical = nullptr)
     {
         brain.state = NpcState::Wandering;
+        if (SupportEngagedBuddy(registry, npc, brain, transform, movement,
+                npcMovement, deltaTime, contactTactical))
+            return;
+        // Одиночный маршрут не требует опроса соседей каждый кадр.
+        Entity buddy = INVALID_ENTITY;
+        if (brain.pairWanderBuddy != INVALID_ENTITY || (!brain.wanderTargetValid && brain.wanderPauseTimer <= 0.0f))
+            buddy = ContactWanderBuddy(registry, npc, brain, contactTactical);
+        if (brain.pairWanderBuddy != INVALID_ENTITY && brain.pairWanderBuddy != buddy)
+        {
+            brain.pairWanderBuddy = INVALID_ENTITY;
+            brain.wanderTargetValid = false;
+            brain.routeDirty = true;
+            NpcNavMeshSystem::InvalidatePath(npc);
+        }
 
         // Пауза между точками нужна не алгоритму, а внешнему виду поведения.
         if (brain.wanderPauseTimer > 0.0f)
@@ -2235,9 +2676,18 @@ private:
                 brain.randomState ^= static_cast<std::uint32_t>(npc * 747796405u + 2891336453u);
             }
             // PickWanderTarget старается выбрать точку внутри текущей комнаты.
-            brain.wanderTarget = PickWanderTarget(registry, brain, transform.position);
+            brain.pairWanderBuddy = INVALID_ENTITY;
+            const bool paired = buddy != INVALID_ENTITY && PickPairWanderTarget(registry, npc, buddy, brain,
+                transform.position, contactTactical->role == NpcSquadRole::Suppressor);
+            if (!paired)
+                brain.wanderTarget = PickWanderTarget(registry, brain, transform.position);
             brain.wanderTargetValid = true;
             brain.routeDirty = true;
+            if (paired && NpcBattleTelemetry::active)
+                NpcBattleTelemetry::RecordDecision({npc, brain.state, "squad_wander", "shared_waypoint",
+                    "Both partners are exploring without a personal contact",
+                    "Walk to the reachable point selected for this pair", "waypoint_committed",
+                    "rule", {{"shared_waypoint", true}}});
         }
 
         const Entity targetRoom = FindContainingRoom(registry, brain.wanderTarget);
@@ -2249,6 +2699,7 @@ private:
         {
             // Текущая точка забывается; после случайной паузы будет создана новая.
             brain.wanderTargetValid = false;
+            brain.pairWanderBuddy = INVALID_ENTITY;
             brain.wanderPauseTimer = 0.5f + Random01(brain) * 2.0f;
             brain.status = "Брожение: точка достигнута";
             StopMovement(movement);
@@ -2259,6 +2710,7 @@ private:
             // баррикады. Не пытаемся вечно идти в неё: забываем
             // waypoint и на следующем шаге берём другой сектор.
             brain.wanderTargetValid = false;
+            brain.pairWanderBuddy = INVALID_ENTITY;
             brain.wanderPauseTimer = 0.15f;
             brain.status = "Брожение: заблокированная точка отброшена";
             StopMovement(movement);
@@ -2360,6 +2812,8 @@ private:
 
     // Главная двухуровневая навигация. Сначала проводит через граф комнат и
     // дверей, затем внутри комнаты запрашивает NavMesh waypoint или идёт прямо.
+    // Общий вход для задач движения. Вызывающее состояние передаёт цель
+    // и читает статус маршрута, включая ожидание двери и прибытие.
     static NavigationResult NavigateTo(
         ECSRegistry& registry,
         Entity npc,
@@ -3196,6 +3650,26 @@ private:
         }
 
         MoveTowards(from, movementTarget, movement, settings);
+    }
+
+    // Use only personal observations. An urgent transfer, empty magazine,
+    // disabled module or out-of-range contact keeps the normal travel speed.
+    static bool ChooseArmedAdvance(ECSRegistry& registry, Entity npc,
+        const NPCCombatComponent& combat, const NpcTacticalComponent& tactical,
+        const DirectX::XMFLOAT3& position)
+    {
+        if (!combat.targetVisible || tactical.underFireTime > 0.0f || tactical.injuryCaution >= 1.0f)
+            return false;
+        const auto* modules = registry.GetComponent<NpcCombatModulesComponent>(npc);
+        if (!NpcCombatModuleOperational(modules, NpcCombatModule::MovingFire) ||
+            !NpcCombatModuleOperational(modules, NpcCombatModule::Engagement))
+            return false;
+        const auto* weapon = registry.GetComponent<WeaponComponent>(
+            WeaponSystem::GetEquippedWeaponEntity(registry, npc));
+        return weapon && !weapon->isReloading && weapon->ammoInMagazine > 0 &&
+            NpcCombatMath::IsWithinDistanceSquared(
+                NpcCombatMath::DistanceSquared(position, combat.lastKnownPosition),
+                (std::min)(weapon->range, combat.rangedAttackRange));
     }
 
     // Преобразует мировую цель в нормализованное направление CharacterMovement

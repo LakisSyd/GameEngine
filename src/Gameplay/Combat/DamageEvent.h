@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <ECSTypes.h>
 #include <DirectXMath.h>
+#include <CharacterBodyDamage.h>
 
 struct DamageEvent
 {
@@ -25,6 +26,11 @@ struct DamageEvent
 	Entity source = INVALID_ENTITY;
 
 	float damageAmount = 0.f;
+
+    // Exact regions are available to scripted tests or a skeletal hit detector.
+    // Capsule ray hits set hasHitPosition and use the spatial fallback.
+    CharacterBodyPart bodyPart = CharacterBodyPart::Unspecified;
+    bool hasHitPosition = false;
 
 	DirectX::XMFLOAT3 hit_position = { 0.0f, 0.0f, 0.0f };
 	DirectX::XMFLOAT3 hit_normal = { 0.0f, 0.0f, 0.0f };

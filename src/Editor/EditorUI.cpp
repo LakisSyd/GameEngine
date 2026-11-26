@@ -144,6 +144,7 @@ static const char* AnimationStateName(AnimationState state)
     case AnimationState::CrouchRifleIdle: return "Crouch Rifle Idle";
     case AnimationState::CrouchRifleWalk: return "Crouch Rifle Walk";
 	case AnimationState::RiflePeekLeft: return "Rifle Peek Left";
+	case AnimationState::RiflePeekRight: return "Rifle Peek Right";
     case AnimationState::Search1: return "Search 1";
     case AnimationState::Search2: return "Search 2";
     case AnimationState::Search3: return "Search 3";
@@ -1149,6 +1150,31 @@ static void DrawWeaponGripEditor(
     ImGui::TextDisabled("World wrist target is in weapon space; FP target is in Socket Studio.");
     ImGui::TextDisabled(
         "Grip updates live. A new model loads after Reload Visual or on next Play.");
+}
+
+static void DrawBodyLayoutSettings(CharacterBodyDamage& body, bool russian)
+{
+    ImGui::Checkbox(russian ? "Подсветка зон тела###BodyZones" : "Highlight body zones###BodyZones",
+        &NpcSimulationStudio::drawBodyZones);
+    if (!ImGui::TreeNode(russian ? "Границы зон###BodyLayout" : "Body zone boundaries###BodyLayout"))
+        return;
+    auto& layout = body.layout;
+    ImGui::TextWrapped("%s", russian
+        ? "Цветные рамки показывают распределение попаданий по капсуле. Высоты в метрах, границы в долях высоты. Сохраните сцену после настройки."
+        : "Colored bounds show capsule hit classification. Heights use meters, boundaries use height ratios. Save the scene to retain changes.");
+    ImGui::DragFloat(russian ? "Высота стоя" : "Standing height", &layout.standingHeight, 0.01f, 0.5f, 4.0f);
+    ImGui::DragFloat(russian ? "Высота сидя" : "Crouched height", &layout.crouchedHeight, 0.01f, 0.4f, layout.standingHeight);
+    ImGui::SliderFloat(russian ? "Начало головы" : "Head starts at", &layout.headStart, 0.6f, 0.95f);
+    ImGui::SliderFloat(russian ? "Верх ног" : "Legs end at", &layout.legEnd, 0.1f, 0.7f);
+    ImGui::SliderFloat(russian ? "Верх рук" : "Arms end at", &layout.armEnd, 0.2f, 0.95f);
+    ImGui::SliderFloat(russian ? "Боковая граница рук" : "Arm lateral boundary", &layout.armWidth, 0.03f, 0.20f);
+    if (ImGui::Button(russian ? "Вернуть настройки Kevin" : "Reset Kevin layout"))
+        layout = {};
+    layout.Normalize();
+    ImGui::TextWrapped("%s", russian
+        ? "Голова — красная, торс — жёлтый, левая рука — голубая, правая — фиолетовая, ноги — светло- и тёмно-зелёные. Стороны указаны для персонажа."
+        : "Head red, torso yellow, left arm blue, right arm purple, legs light/dark green. Sides follow the character.");
+    ImGui::TreePop();
 }
 
 template <typename RegistryT>
@@ -2193,6 +2219,21 @@ static bool DragFloat3Colored(const char* id, float v[3], float speed = 0.1f)
     return changed;
 }
 
+void EditorUI::ReportArenaAction(const std::string& status, Entity spawned,
+    bool sceneReplaced)
+{
+    if (sceneReplaced)
+    {
+        // A scene reload can reuse the same numeric entity IDs. Clear the old
+        // selection and require Save As for experiments on the bundled arena.
+        SetSelection(SelectedType::None, -1);
+        m_lastSavePath.clear();
+    }
+    if (spawned != INVALID_ENTITY)
+        SetSelection(SelectedType::Object, static_cast<int>(spawned));
+    SetEditorStatus(status);
+}
+
 void EditorUI::RenderMainMenu(SceneManager& sceneManager)
 {
     ImGui::PushStyleColor(ImGuiCol_MenuBarBg, ImVec4(0.08f, 0.08f, 0.08f, 1.00f));
@@ -2271,6 +2312,24 @@ void EditorUI::RenderMainMenu(SceneManager& sceneManager)
         {
             ImGui::MenuItem("Show Inactive Entities", nullptr, &m_showInactiveEntities);
             ImGui::MenuItem("Transform Snapping", nullptr, &m_transformSnapEnabled);
+            ImGui::EndMenu();
+        }
+
+        if (ImGui::BeginMenu("Combat Arena"))
+        {
+            if (ImGui::MenuItem("Open training arena"))
+                m_arenaAction = ArenaAction::Open;
+            if (ImGui::MenuItem("Run training arena"))
+                m_arenaAction = ArenaAction::Run;
+            ImGui::Separator();
+            ImGui::BeginDisabled(!sceneManager.IsCombatArenaLoaded());
+            if (ImGui::MenuItem("Spawn equipped Iridian NPC"))
+                m_arenaAction = ArenaAction::SpawnIridian;
+            if (ImGui::MenuItem("Spawn equipped Sirius NPC"))
+                m_arenaAction = ArenaAction::SpawnSirius;
+            if (ImGui::MenuItem("Spawn / reset equipped player"))
+                m_arenaAction = ArenaAction::SpawnPlayer;
+            ImGui::EndDisabled();
             ImGui::EndMenu();
         }
 
@@ -2860,6 +2919,8 @@ static void RenderNpcCombatLab(
     ImGui::SameLine();
     if (ImGui::Button(L("Full individual", "Полный одиночный")))
         applyPreset(NpcCombatModulePreset::FullIndividual);
+    if (ImGui::Button(L("Squad", "Отряд")))
+        applyPreset(NpcCombatModulePreset::Squad);
 
     if (ImGui::Button(L(
         "Copy these modules to all combat NPCs",
@@ -2924,14 +2985,18 @@ static void RenderNpcCombatLab(
         &modules->peekCycle);
     moduleCheckbox(L("Reposition after peek", "Смена позиции после peek"),
         &modules->coverReposition);
-    moduleCheckbox(L("Dynamic cover provider", "Динамический поиск укрытий"),
-        &modules->dynamicCover);
+    ImGui::TextDisabled("%s", L("Cover selection uses dynamic geometry", "Выбор укрытия использует динамическую геометрию"));
     moduleCheckbox(L("Moving fire", "Стрельба на ходу"),
         &modules->movingFire);
     moduleCheckbox(L("Incoming-fire reaction", "Реакция на входящий огонь"),
         &modules->incomingFireReaction);
-    moduleCheckbox(L("Squad tactics (pipeline parked)", "Групповая тактика (пайплайн отключён)"),
+    moduleCheckbox(L("Squad coordination", "Координация отряда"),
         &modules->squadTactics);
+    if (modules->squadTactics)
+    {
+        moduleCheckbox(L("Pair exploration (experimental)", "Парное исследование (опыт)"), &modules->pairWander);
+        moduleCheckbox(L("Radio captions (experimental)", "Радиореплики (опыт)"), &modules->squadRadio);
+    }
 
     if (modules->peekCycle && !modules->coverSelection)
     {
@@ -2945,12 +3010,6 @@ static void RenderNpcCombatLab(
             "Dynamic cover is a provider and needs Cover selection.",
             "Динамический поиск — поставщик и требует модуль выбора укрытия."));
     }
-    if (modules->squadTactics)
-    {
-        ImGui::TextColored(COL_ORANGE, "%s", L(
-            "The squad coordinator remains globally parked until individual combat is stable.",
-            "Координатор отряда пока глобально отключён до стабилизации индивидуального боя."));
-    }
 
     const auto* combat = registry.GetComponent<NPCCombatComponent>(npc);
     const auto* brain = registry.GetComponent<NpcBrainComponent>(npc);
@@ -2962,8 +3021,36 @@ static void RenderNpcCombatLab(
     ImGui::Text(L("Target: %u | visible: %s", "Цель: %u | видна: %s"),
         combat ? static_cast<unsigned>(combat->targetEntity) : 0u,
         combat && combat->targetVisible ? L("yes", "да") : L("no", "нет"));
+    if (combat)
+    {
+        // These are the observer's remembered cues after losing personal sight.
+        ImGui::Text(L("Contact recheck: %.2f s", "Проверка последнего контакта: %.2f с"),
+            combat->targetRecheckTime);
+        ImGui::Text(L("Observed reload: %.2f s", "Замеченная перезарядка: %.2f с"),
+            combat->observedReloadTime);
+    }
     if (tactical)
     {
+        if (modules->squadTactics)
+        {
+            const char* role = tactical->role == NpcSquadRole::Suppressor
+                ? L("suppressor", "подавляющий") : tactical->role == NpcSquadRole::Flanker
+                ? L("flanker", "флангер") : L("unassigned", "нет");
+            ImGui::Text(L("Squad %d | role: %s", "Отряд %d | роль: %s"), tactical->squadId, role);
+            if (tactical->squadBuddy != INVALID_ENTITY)
+                ImGui::Text(L("Partner: NPC %u", "Напарник: NPC %u"), static_cast<unsigned>(tactical->squadBuddy));
+            if (modules->squadRadio && tactical->radio.remaining > 0.0f)
+                ImGui::Text(L("Radio to NPC %u: %s", "В эфире для NPC %u: %s"),
+                    static_cast<unsigned>(tactical->radio.peer),
+                    tactical->radio.Text(NpcSimulationStudio::russianInterface));
+            if (tactical->waitingForSquadReload)
+                ImGui::TextUnformatted(L("Partial reload deferred while partner reloads",
+                    "Дозарядка отложена, пока напарник перезаряжается"));
+            if (tactical->squadHintTime > 0.0f)
+                ImGui::Text(L("Ally report from NPC %u | %.1f s left",
+                    "Сообщение от NPC %u | осталось %.1f с"),
+                    static_cast<unsigned>(tactical->squadHintSource), tactical->squadHintTime);
+        }
         ImGui::Text(L(
             "Cover: %s | moving to peek: %s | exposed: %s",
             "Укрытие: %s | выход к peek: %s | открыт: %s"),
@@ -3271,6 +3358,7 @@ void EditorUI::UpdatePlayOverlay(SceneManager& sceneManager, bool uiCursorActive
                 {
                     static float damageAmount = 20.0f;
                     static int damageType = 0;
+                    static int damageBodyPart = 0;
                     ImGui::TextWrapped("%s", L(
                         "Uses the real DamageSystem pipeline. Near miss sends threat without reducing health.",
                         "Использует настоящий DamageSystem. Близкий выстрел создаёт угрозу без потери здоровья."));
@@ -3282,6 +3370,11 @@ void EditorUI::UpdatePlayOverlay(SceneManager& sceneManager, bool uiCursorActive
                         ? damageTypesRussian : damageTypesEnglish;
                     ImGui::Combo(L("Damage type###DamageType", "Тип урона###DamageType"),
                         &damageType, damageTypes, IM_ARRAYSIZE(damageTypesEnglish));
+                    const char* bodyPartsEnglish[] = {"Whole body", "Head", "Torso", "Left arm", "Right arm", "Left leg", "Right leg"};
+                    const char* bodyPartsRussian[] = {"Общий урон", "Голова", "Торс", "Левая рука", "Правая рука", "Левая нога", "Правая нога"};
+                    ImGui::Combo(L("Body part###DamageBodyPart", "Часть тела###DamageBodyPart"),
+                        &damageBodyPart, NpcSimulationStudio::russianInterface ? bodyPartsRussian : bodyPartsEnglish,
+                        IM_ARRAYSIZE(bodyPartsEnglish));
                     const Entity damageTarget = NpcSimulationStudio::inspectedNpc;
                     ImGui::BeginDisabled(damageTarget == INVALID_ENTITY);
                     if (ImGui::Button(L("Apply hit###ApplyHit", "Нанести удар###ApplyHit"),
@@ -3291,6 +3384,7 @@ void EditorUI::UpdatePlayOverlay(SceneManager& sceneManager, bool uiCursorActive
                         request.target = damageTarget;
                         request.source = playerEntity;
                         request.amount = damageAmount;
+                        request.bodyPart = static_cast<CharacterBodyPart>(damageBodyPart);
                         const DamageEvent::DamageType mappedTypes[] = {
                             DamageEvent::DamageType::Physical, DamageEvent::DamageType::Fire,
                             DamageEvent::DamageType::Electric, DamageEvent::DamageType::Laser };
@@ -3426,11 +3520,28 @@ void EditorUI::UpdatePlayOverlay(SceneManager& sceneManager, bool uiCursorActive
                 if (ImGui::BeginTabItem(L("Inspector###InspectorTab", "Инспектор###InspectorTab")))
                 {
                     const Entity npc = NpcSimulationStudio::inspectedNpc;
-                    if (const auto* vitals =
+                    if (auto* vitals =
                         simRegistry.GetComponent<CharacterVitalsComponent>(npc))
                     {
                         ImGui::Text(L("Health: %.1f / %.1f", "Здоровье: %.1f / %.1f"),
                             vitals->health, vitals->maxHealth);
+                        DrawBodyLayoutSettings(vitals->body, NpcSimulationStudio::russianInterface);
+                        if (ImGui::TreeNode(L("Body condition###NpcBodyCondition", "Состояние частей тела###NpcBodyCondition")))
+                        {
+                            const char* names[] = {"", "Голова", "Торс", "Левая рука", "Правая рука", "Левая нога", "Правая нога"};
+                            for (int i = 1; i < static_cast<int>(CharacterBodyPart::Count); ++i)
+                            {
+                                const auto part = static_cast<CharacterBodyPart>(i);
+                                ImGui::Text("%s", NpcSimulationStudio::russianInterface ? names[i] : CharacterBodyPartName(part));
+                                ImGui::ProgressBar(vitals->body.Severity(part, vitals->maxHealth), ImVec2(-1, 0));
+                            }
+                            ImGui::Text(L("Movement x%.2f | aim time x%.2f | sprint %s",
+                                "Движение x%.2f | время прицела x%.2f | спринт %s"),
+                                vitals->body.MovementScale(vitals->maxHealth),
+                                vitals->body.AimDelayScale(vitals->maxHealth),
+                                vitals->body.CanSprint(vitals->maxHealth) ? L("yes", "да") : L("no", "нет"));
+                            ImGui::TreePop();
+                        }
                     }
                     if (const auto* brain = simRegistry.GetComponent<NpcBrainComponent>(npc))
                     {
@@ -3559,6 +3670,28 @@ void EditorUI::UpdatePlayOverlay(SceneManager& sceneManager, bool uiCursorActive
                         ImGui::Text(L("Decision %.2f | reposition %.2f | stuck %.2f",
                             "Решение %.2f | смена позиции %.2f | без движения %.2f"),
                             tactical->decisionTimer, tactical->repositionCooldown, tactical->noProgressTime);
+                        if (ImGui::TreeNode(L("Cover route###StudioCoverRoute", "Маршрут к укрытию###StudioCoverRoute")))
+                        {
+                            ImGui::TextWrapped("%s", NpcSimulationStudio::DisplayRuntimeText(
+                                tactical->lastCoverRouteDecision).c_str());
+                            ImGui::Text(L("Last route: %.2f m | hits on current transfer: %d",
+                                "Последний маршрут: %.2f м | попаданий на текущем переходе: %d"),
+                                tactical->lastCoverRouteLength, tactical->coverTravelHits);
+                            ImGui::Text(L("Rejected in last search: crosses opponent %d | too long %d",
+                                "Отказы в последнем поиске: рядом с противником %d | слишком далеко %d"),
+                                tactical->coverRejectedContactRoute, tactical->coverRejectedLongRoute);
+                            ImGui::Text(L("Local moves: %d | attempts %d | cooldown %.2f",
+                                "Локальных смен: %d | попыток %d | задержка %.2f"),
+                                tactical->localRepositions, tactical->localRepositionAttempts,
+                                tactical->localRepositionCooldown);
+                            ImGui::Text(L("Ineffective peeks: %d | rejected opening %.2f sec",
+                                "Неудачных выходов: %d | запрет выхода %.2f сек"),
+                                tactical->ineffectivePeekCount, tactical->blockedPeekTime);
+                            if (const auto* routeBrain = simRegistry.GetComponent<NpcBrainComponent>(npc))
+                                ImGui::Text(L("Physical progress timer: %.2f", "Таймер отсутствия прогресса: %.2f"),
+                                    routeBrain->stuckTimer);
+                            ImGui::TreePop();
+                        }
                         ImGui::Text(L("Under fire: %.2f", "Под огнём: %.2f"),
                             tactical->underFireTime);
                         ImGui::Text(L(
@@ -3712,6 +3845,21 @@ void EditorUI::UpdatePlayOverlay(SceneManager& sceneManager, bool uiCursorActive
                     ImGui::TextWrapped("Order: %s", t->status.c_str());
                     ImGui::TextWrapped("Last transition: %s", t->lastTacticalTransition.c_str());
                     ImGui::Text("Firing position hold: %.1fs", t->firingPositionHold);
+                    if (const auto* position = registry.GetComponent<TransformComponent>(npc))
+                        ImGui::Text("Current position: %.2f %.2f %.2f",
+                            position->position.x, position->position.y, position->position.z);
+                    ImGui::Text("Dynamic search: %.3f ms | rays %llu | candidates %d",
+                        t->coverSearchMilliseconds, t->coverSearchRaycasts, t->coverCandidatesChecked);
+                    ImGui::Text("Score (lower better): current %.2f | selected %.2f",
+                        t->currentPositionScore, t->selectedPositionScore);
+                    ImGui::Text("Protection lower/torso/head: %.0f%% / %.0f%% / %.0f%%",
+                        t->currentBodyProtection[0] * 100.0f, t->currentBodyProtection[1] * 100.0f,
+                        t->currentBodyProtection[2] * 100.0f);
+                    ImGui::TextWrapped("Selection: %s", t->coverSelectionReason.c_str());
+                    ImGui::TextWrapped("Leave / stay: %s", t->coverDepartureReason.c_str());
+                    ImGui::Text("Cover: %.2f %.2f %.2f | Peek: %.2f %.2f %.2f",
+                        t->coverPosition.x, t->coverPosition.y, t->coverPosition.z,
+                        t->peekPosition.x, t->peekPosition.y, t->peekPosition.z);
                     ImGui::Text("Cover rejected: protection %d | sight %d | path %d",
                         t->coverRejectedProtection, t->coverRejectedSight, t->coverRejectedPath);
                     ImGui::Text("Moving aim: %.2fs | no suitable cover: %s",
@@ -7091,6 +7239,7 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
 
 
 
+        DrawBodyLayoutSettings(vitals->body, true);
         ImGui::DragFloat("Oxygen##character_vitals", &vitals->oxygen,
             1.0f, 0.0f, vitals->maxOxygen);
         ImGui::DragFloat("Max oxygen##character_vitals", &vitals->maxOxygen,
@@ -7234,6 +7383,8 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
                 ImGui::SameLine();
                 if (ImGui::Button("Full individual##npc_modules_full"))
                     applyEditorPreset(NpcCombatModulePreset::FullIndividual);
+                if (ImGui::Button("Squad##npc_modules_squad"))
+                    applyEditorPreset(NpcCombatModulePreset::Squad);
 
                 editorModuleCheckbox("Perception##npc_module", &modules->perception);
                 editorModuleCheckbox("Engagement##npc_module", &modules->engagement);
@@ -7244,16 +7395,26 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
                 editorModuleCheckbox("Cover selection##npc_module", &modules->coverSelection);
                 editorModuleCheckbox("Peek cycle##npc_module", &modules->peekCycle);
                 editorModuleCheckbox("Cover reposition##npc_module", &modules->coverReposition);
-                editorModuleCheckbox("Dynamic cover##npc_module", &modules->dynamicCover);
+                ImGui::TextDisabled("Cover selection uses dynamic geometry");
                 editorModuleCheckbox("Moving fire##npc_module", &modules->movingFire);
                 editorModuleCheckbox("Incoming-fire reaction##npc_module",
                     &modules->incomingFireReaction);
-                editorModuleCheckbox("Squad tactics (parked)##npc_module",
+                editorModuleCheckbox("Squad coordination##npc_module",
                     &modules->squadTactics);
+                if (modules->squadTactics)
+                {
+                    editorModuleCheckbox("Pair exploration (experimental)##npc_module", &modules->pairWander);
+                    editorModuleCheckbox("Radio captions (experimental)##npc_module", &modules->squadRadio);
+                }
             }
         }
         if (auto* tactical = registry.GetComponent<NpcTacticalComponent>(entity))
         {
+            ImGui::SeparatorText("Squad");
+            if (ImGui::InputInt("Squad ID##npc_tactical", &tactical->squadId))
+                NpcSimulationStudio::step = true;
+            ImGui::Text("Role: %s", NpcSquadRoleName(tactical->role));
+            ImGui::TextDisabled("Positive IDs group members of the same faction. Use 0 for solo.");
             ImGui::SeparatorText("Individual combat tactics");
             static const char* tacticalStyleNames[] =
             {
@@ -7311,8 +7472,7 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
                 0.5f, 0.0f, 100.0f, "%.1f m");
             ImGui::DragFloat("Preferred range##npc_tactical", &tactical->preferredRange,
                 0.1f, 0.5f, 50.0f, "%.1f m");
-            ImGui::Checkbox("Dynamic cover fallback##npc_tactical",
-                &tactical->allowDynamicCover);
+            ImGui::TextDisabled("Dynamic cover is the automatic cover provider");
             ImGui::DragFloat("Dynamic cover radius##npc_tactical",
                 &tactical->dynamicCoverSearchRadius,
                 0.25f, 4.0f, 30.0f, "%.1f m");

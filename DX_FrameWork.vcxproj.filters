@@ -138,6 +138,9 @@
     <ClInclude Include="src\Gameplay\AI\NpcCombatDecisionRules.h">
       <Filter>Gameplay\NPC\AI</Filter>
     </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\NpcEngagementPosition.h">
+      <Filter>Gameplay\NPC\AI</Filter>
+    </ClInclude>
     <ClInclude Include="src\Gameplay\AI\NpcCombatMath.h">
       <Filter>Gameplay\NPC\AI</Filter>
     </ClInclude>
@@ -151,6 +154,21 @@
       <Filter>Gameplay\NPC\AI</Filter>
     </ClInclude>
     <ClInclude Include="src\Gameplay\AI\NpcCoverLifecycle.h">
+      <Filter>Gameplay\NPC\AI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\NpcCoverTransitionDecision.h">
+      <Filter>Gameplay\NPC\AI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\NpcCoverReservations.h">
+      <Filter>Gameplay\NPC\AI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\NpcCoverProtection.h">
+      <Filter>Gameplay\NPC\AI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\NpcBattleTelemetry.h">
+      <Filter>Gameplay\NPC\AI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\NpcBattleDiagnostics.h">
       <Filter>Gameplay\NPC\AI</Filter>
     </ClInclude>
     <ClInclude Include="src\Gameplay\AI\NpcSimulationStudio.h">
@@ -372,6 +390,12 @@
     <ClInclude Include="CharacterVitalsComponent.h">
       <Filter>Gameplay</Filter>
     </ClInclude>
+    <ClInclude Include="CharacterBodyDamage.h">
+      <Filter>Gameplay</Filter>
+    </ClInclude>
+    <ClInclude Include="CharacterBodyDebug.h">
+      <Filter>Gameplay</Filter>
+    </ClInclude>
     <ClInclude Include="NpcCommandSystem.h">
       <Filter>Gameplay\NPC</Filter>
     </ClInclude>
@@ -405,6 +429,12 @@
       <Filter>Файлы заголовков</Filter>
     </ClInclude>
     <ClInclude Include="src\Core\ApplicationClass.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Core\NpcBattleOptions.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Core\NpcBattleQA.inl">
       <Filter>Core</Filter>
     </ClInclude>
     <ClInclude Include="src\Core\CameraController.h">

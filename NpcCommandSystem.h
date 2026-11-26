@@ -105,6 +105,8 @@ private:
     // Почему сначала очищаются обе Entity-цели: иначе после смены FollowEntity
     // на MoveToRoom в brain осталась бы старая targetEntity. Текущей логике это
     // не мешает, но сильно путает отладку и будущую сериализацию.
+    // Общий вход для ручных команд. Он меняет источник управления и
+    // сбрасывает маршрут, чтобы новая команда начала строить свой путь.
     static void Begin(NpcBrainComponent& brain, NpcCommandType type)
     {
         brain.debugDoorSnapshotCaptured = false;

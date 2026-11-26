@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include "CharacterBodyDamage.h"
 
 // Общие изменяемые характеристики персонажа. Значения измеряются в очках,
 // скорости изменения — в очках в секунду.
@@ -8,6 +9,9 @@ struct CharacterVitalsComponent
 {
     float health = 100.0f;
     float maxHealth = 100.0f;
+
+    // Per-region impairment persists with the character independently of HP.
+    CharacterBodyDamage body;
 
     float oxygen = 100.0f;
     float maxOxygen = 100.0f;
@@ -27,7 +31,8 @@ struct CharacterVitalsComponent
 
     void Normalize()
     {
-        maxHealth = (std::max)(0.0f, maxHealth);
+        maxHealth = std::isfinite(maxHealth) ? (std::max)(0.0f, maxHealth) : 0.0f;
+        body.Normalize(maxHealth);
         maxOxygen = (std::max)(0.0f, maxOxygen);
         maxStamina = (std::max)(0.0f, maxStamina);
 

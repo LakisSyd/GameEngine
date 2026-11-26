@@ -2140,11 +2140,17 @@ void AssimpModelClass::UpdateAnimation(AnimationComponent& animComp, float delta
     float ticksPerSecond = (anim.ticksPerSecond > 0.0f) ? anim.ticksPerSecond : 24.0f;
 
     // 1. пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ
-    animComp.currentTime += deltaTime * animComp.GetClipSpeed(anim.name);
+    const bool clampPeek = animComp.peekPlaybackDirection != 0 &&
+        !animComp.socketPreviewEnabled;
+    const int direction = clampPeek ? animComp.peekPlaybackDirection : 1;
+    animComp.currentTime += deltaTime * animComp.GetClipSpeed(anim.name) * direction;
 
     // 2. пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
     float animDurationSec = anim.duration / ticksPerSecond;
-    if (animDurationSec > 0.0f) {
+    if (clampPeek) {
+        animComp.currentTime = std::clamp(animComp.currentTime, 0.0f, animDurationSec);
+    }
+    else if (animDurationSec > 0.0f) {
         animComp.currentTime = fmodf(animComp.currentTime, animDurationSec);
         if (animComp.currentTime < 0.0f) animComp.currentTime += animDurationSec;
     }
@@ -2154,7 +2160,8 @@ void AssimpModelClass::UpdateAnimation(AnimationComponent& animComp, float delta
 
     // 3. пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ (пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ!)
     float animTimeTicks = animComp.currentTime * ticksPerSecond;
-    animTimeTicks = anim.duration > 0.001f ? fmodf(animTimeTicks, anim.duration) : 0.0f;
+    animTimeTicks = clampPeek ? std::clamp(animTimeTicks, 0.0f, anim.duration)
+        : anim.duration > 0.001f ? fmodf(animTimeTicks, anim.duration) : 0.0f;
     if (animTimeTicks < 0.0f) animTimeTicks += anim.duration;
 
     // 4. ?? пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ: пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ, пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
@@ -2620,17 +2627,20 @@ bool AssimpModelClass::TryGetAnimationNodeEditTransforms(
     const AnimationClip& baseClip = m_animations[animComp.animationIndex];
     const AnimationClip* upperClip = GetAnimation(animComp.upperBodyAnimationIndex);
     const std::string wanted = NormalizeBoneName(requestedNode);
-    const auto clipTicks = [](const AnimationClip& clip, float seconds)
+    const auto clipTicks = [](const AnimationClip& clip, float seconds, bool clamp)
     {
         const float rate = clip.ticksPerSecond > 0.0f ? clip.ticksPerSecond : 24.0f;
         float ticks = seconds * rate;
+        if (clamp)
+            return std::clamp(ticks, 0.0f, clip.duration);
         if (clip.duration > 0.001f)
             ticks = std::fmod(ticks, clip.duration);
         return ticks < 0.0f ? ticks + clip.duration : ticks;
     };
-    const float baseTime = clipTicks(baseClip, animComp.currentTime);
+    const float baseTime = clipTicks(baseClip, animComp.currentTime,
+        animComp.peekPlaybackDirection != 0 && !animComp.socketPreviewEnabled);
     const float upperTime = upperClip
-        ? clipTicks(*upperClip, animComp.upperBodyTime) : 0.0f;
+        ? clipTicks(*upperClip, animComp.upperBodyTime, false) : 0.0f;
 
     bool found = false;
     auto visit = [&](auto&& self, const aiNode* node,

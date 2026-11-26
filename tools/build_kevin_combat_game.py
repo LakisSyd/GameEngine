@@ -24,7 +24,8 @@ independent_hand_actions.update(action.name for action in bpy.data.actions
 independent_hand_actions.update(action.name for action in bpy.data.actions
                                 if action.name.startswith(('Kevin_Pistol_', 'Kevin_Crouch_')))
 independent_hand_actions.update(action.name for action in bpy.data.actions
-                                if action.name.startswith('Kevin_Rifle_Peek_'))
+                                if action.name.startswith('Kevin_Rifle_Peek_')
+                                and not action.get('Uses Left Hand Child Of', False))
 # Only gameplay clips are baked. Optional authored clips can be previewed in
 # game without changing the weapon profile's current idle/shot pairing.
 required_actions = ('Kevin_Idle', 'Kevin_Walk', 'Kevin_Run',

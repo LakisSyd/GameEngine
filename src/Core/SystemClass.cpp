@@ -33,7 +33,7 @@ SystemClass::~SystemClass() { Shutdown(); }
 //   3. Создать и инициализировать графическую подсистему (ApplicationClass)
 //   4. Передать указатель на InputClass в Application
 // ============================================================================
-bool SystemClass::Initialize()
+bool SystemClass::Initialize(const NpcBattleOptions* battleOptions)
 {
     // Make retrying initialization deterministic after either a successful
     // run or a partial failure.
@@ -42,7 +42,8 @@ bool SystemClass::Initialize()
     int screenWidth = 0, screenHeight = 0;
 
     // Шаг 1: создаём окно, screenWidth/screenHeight заполняются функцией
-    InitializeWindows(screenWidth, screenHeight);
+    m_batchMode = battleOptions != nullptr;
+    InitializeWindows(screenWidth, screenHeight, m_batchMode);
     if (!m_hwnd)
     {
         Shutdown();
@@ -55,7 +56,7 @@ bool SystemClass::Initialize()
 
     // Шаг 3: графическая подсистема — Direct3D, шейдеры, сцена, редактор
     m_Application = std::make_unique<ApplicationClass>();
-    bool result = m_Application->Initialize(screenWidth, screenHeight, m_hwnd);
+    bool result = m_Application->Initialize(screenWidth, screenHeight, m_hwnd, battleOptions);
     if (!result)
     {
         Shutdown();
@@ -105,7 +106,7 @@ void SystemClass::Shutdown()
 //   2. Проверить WM_QUIT → завершить цикл
 //   3. Иначе → обработать один кадр игры
 // ============================================================================
-void SystemClass::Run()
+bool SystemClass::Run()
 {
     MSG msg = {};
     bool done = false;
@@ -152,6 +153,7 @@ void SystemClass::Run()
         // 4. Сброс флага шага после кадра
         TimeManager::Instance().ResetStep();
     }
+    return !m_batchMode || m_Application->BattleQaSucceeded();
 }
 
 
@@ -184,6 +186,8 @@ bool SystemClass::Frame()
 // ============================================================================
 LRESULT CALLBACK SystemClass::MessageHandler(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
+    if (m_batchMode || !m_Input)
+        return DefWindowProc(hwnd, msg, wparam, lparam);
     switch (msg)
     {
         // ── Клавиатура ────────────────────────────────────────────────────────────
@@ -234,7 +238,7 @@ LRESULT CALLBACK SystemClass::MessageHandler(HWND hwnd, UINT msg, WPARAM wparam,
 // Регистрирует класс окна, создаёт окно нужного размера (полный экран / оконный)
 // и показывает его. Стиль WS_POPUP убирает рамку и заголовок.
 // ============================================================================
-void SystemClass::InitializeWindows(int& screenWidth, int& screenHeight)
+void SystemClass::InitializeWindows(int& screenWidth, int& screenHeight, bool hidden)
 {
     WNDCLASSEX wc;
     DEVMODE    dmSettings;
@@ -267,7 +271,13 @@ void SystemClass::InitializeWindows(int& screenWidth, int& screenHeight)
     int desktopWidth = GetSystemMetrics(SM_CXSCREEN);
     int desktopHeight = GetSystemMetrics(SM_CYSCREEN);
 
-    if (FULL_SCREEN)
+    if (hidden)
+    {
+        screenWidth = 640;
+        screenHeight = 480;
+        posX = posY = 0;
+    }
+    else if (FULL_SCREEN)
     {
         // Полноэкранный режим: меняем разрешение дисплея и занимаем весь экран
         screenWidth = desktopWidth;
@@ -312,11 +322,13 @@ void SystemClass::InitializeWindows(int& screenWidth, int& screenHeight)
         nullptr
     );
 
-    ShowWindow(m_hwnd, SW_SHOW);
-    SetForegroundWindow(m_hwnd);
-    SetFocus(m_hwnd);
-
-    ShowCursor(true); // системный курсор; в будущем можно заменить кастомным
+    if (!hidden)
+    {
+        ShowWindow(m_hwnd, SW_SHOW);
+        SetForegroundWindow(m_hwnd);
+        SetFocus(m_hwnd);
+        ShowCursor(true);
+    }
 }
 
 // ============================================================================
@@ -331,9 +343,10 @@ void SystemClass::ShutdownWindows()
         return;
     }
 
-    ShowCursor(true);
+    if (!m_batchMode)
+        ShowCursor(true);
 
-    if (FULL_SCREEN)
+    if (FULL_SCREEN && !m_batchMode)
         ChangeDisplaySettings(nullptr, 0); // вернуть исходное разрешение дисплея
 
     if (m_hwnd)

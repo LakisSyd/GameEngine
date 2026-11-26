@@ -3,6 +3,8 @@
 #include <cctype>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <utility>
 #include "FileSystem.h"
 #include "PhysicsSystem.h"
 #include "helper.h"
@@ -34,6 +36,8 @@
 #include "../../StateSystem.h"
 #include "Gameplay/AI/NpcNavMeshSystem.h"
 #include "Gameplay/AI/NpcSimulationStudio.h"
+#include "Gameplay/AI/NpcBattleDiagnostics.h"
+#include "CharacterBodyDebug.h"
 #include "Gameplay/AI/NpcCombatModuleSystem.h"
 #include "Gameplay/AI/NpcCombatDebugCommandSystem.h"
 #include "Gameplay/AI/NpcSquadCombatSystem.h"
@@ -42,6 +46,16 @@
 // ============================================================================
 // Конструктор — все поля инициализируются в заголовке (= nullptr / = 0)
 // ============================================================================
+
+ApplicationClass::ApplicationClass()
+    : m_assetLoadSystem(m_jobSystem)
+{
+}
+
+ApplicationClass::~ApplicationClass()
+{
+    Shutdown();
+}
 
 
 std::wstring Utf8ToWide(const std::string& text)
@@ -181,9 +195,13 @@ ID3D11ShaderResourceView* ApplicationClass::LoadSkyboxFromWorldSettings(
 // ============================================================================
 // Initialize
 // ============================================================================
-bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
+bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd,
+    const NpcBattleOptions* battleOptions)
 {
     Shutdown();
+    m_battleOptions.reset();
+    if (battleOptions)
+        m_battleOptions = *battleOptions;
     m_isShutdown = false;
     struct InitializationGuard
     {
@@ -196,6 +214,13 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
     m_screenWidth = screenWidth;
     m_screenHeight = screenHeight;
 
+    const auto initializationError = [&](const wchar_t* message) {
+        if (m_battleOptions)
+            std::fprintf(stderr, "NPC battle: %ls\n", message);
+        else
+            MessageBox(hwnd, message, L"Error", MB_OK);
+    };
+
     // -- Direct3D -------------------------------------------------------------
     m_direct3D = std::make_unique<D3DClass>();
     if (!m_direct3D) return false;
@@ -203,7 +228,7 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
     if (!m_direct3D->Initialize(screenWidth, screenHeight, VSYNC_ENABLED, hwnd,
         FULL_SCREEN, SCREEN_DEPTH, SCREEN_NEAR))
     {
-        MessageBox(hwnd, L"Failed to initialize Direct3D", L"Error", MB_OK);
+        initializationError(L"Failed to initialize Direct3D");
         return false;
     }
 
@@ -230,6 +255,8 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
     // -- EditorUI -------------------------------------------------------------
     if (!m_editorUI.Initialize(hwnd, m_direct3D->GetDevice(), m_direct3D->GetDeviceContext(), m_gameFs.get()))
         return false;
+    if (m_battleOptions)
+        ImGui::GetIO().IniFilename = nullptr;
 
     // -- Камера ---------------------------------------------------------------
     m_camera = std::make_unique<CameraClass>();
@@ -247,7 +274,7 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
     if (!m_lightSphereModel->Initialize(m_direct3D->GetDevice(), m_direct3D->GetDeviceContext(),
         "assets/model/sphere.obj", "assets/texture/stone.tga"))
     {
-        MessageBox(hwnd, L"Failed to load light sphere model", L"Error", MB_OK);
+        initializationError(L"Failed to load light sphere model");
         return false;
     }
 
@@ -292,7 +319,7 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
     m_physicsDebugRenderer = new PhysicsDebugRenderer();
     if (!m_physicsDebugRenderer->Initialize(m_direct3D->GetDevice()))
     {
-        MessageBox(hwnd, L"Failed to initialize PhysicsDebugRenderer", L"Error", MB_OK);
+        initializationError(L"Failed to initialize PhysicsDebugRenderer");
         return false;
     }
 
@@ -301,19 +328,19 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
     m_compartmentRenderer = new CompartmentDebugRenderer();
     if (!m_compartmentRenderer->Initialize(m_direct3D->GetDevice()))
     {
-        MessageBox(hwnd, L"Failed to initialize CompartmentDebugRenderer", L"Error", MB_OK);
+        initializationError(L"Failed to initialize CompartmentDebugRenderer");
         return false;
     }
 
     if (!m_areaDebugRenderer.Initialize(m_direct3D->GetDevice()))
     {
-        MessageBox(hwnd, L"Failed to initialize AreaDebugRenderer", L"Error", MB_OK);
+        initializationError(L"Failed to initialize AreaDebugRenderer");
         return false;
     }
     // Инициализируем физику
     if (!PhysicsSystem::InitializeWorld())
     {
-        MessageBox(hwnd, L"Failed to initialize Bullet Physics", L"Error", MB_OK);
+        initializationError(L"Failed to initialize Bullet Physics");
         return false;
     }
 
@@ -321,7 +348,7 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
     m_shadowMap = new ShadowMap();
     if (!m_shadowMap->Initialize(m_direct3D->GetDevice(), 1024, 1024))
     {
-        MessageBox(hwnd, L"Failed to init ShadowMap", L"Error", MB_OK);
+        initializationError(L"Failed to init ShadowMap");
         return false;
     }
 
@@ -331,7 +358,7 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
     m_shadowShader = new ShadowShaderClass();
     if (!m_shadowShader->Initialize(m_direct3D->GetDevice(), hwnd))
     {
-        MessageBox(hwnd, L"Failed to init ShadowShader", L"Error", MB_OK);
+        initializationError(L"Failed to init ShadowShader");
         return false;
     }
 
@@ -381,14 +408,14 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
     m_reflectionTexture = new RenderTextureClass;
     if (!m_reflectionTexture->Initialize(m_direct3D->GetDevice(), 512, 512, SCREEN_DEPTH, SCREEN_NEAR, 1))
     {
-        MessageBox(hwnd, L"Failed to initialize ReflectionTexture", L"Error", MB_OK);
+        initializationError(L"Failed to initialize ReflectionTexture");
         return false;
     }
 
     m_refractionTexture = new RenderTextureClass;
     if (!m_refractionTexture->Initialize(m_direct3D->GetDevice(), 512, 512, SCREEN_DEPTH, SCREEN_NEAR, 1))
     {
-        MessageBox(hwnd, L"Failed to initialize RefractionTexture", L"Error", MB_OK);
+        initializationError(L"Failed to initialize RefractionTexture");
         return false;
     }
 
@@ -470,7 +497,7 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
     m_renderTexture = new RenderTextureClass;
     if (!m_renderTexture->Initialize(m_direct3D->GetDevice(), 512, 512, SCREEN_DEPTH, SCREEN_NEAR, 1))
     {
-        MessageBox(hwnd, L"Failed to initialize RenderTexture", L"Error", MB_OK);
+        initializationError(L"Failed to initialize RenderTexture");
         return false;
     }
 
@@ -478,7 +505,7 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd)
     if (!m_renderQuad->Initialize(m_direct3D->GetDevice(), m_direct3D->GetDeviceContext(),
         screenHeight, screenWidth, 256, 256))
     {
-        MessageBox(hwnd, L"Failed to initialize RenderQuad", L"Error", MB_OK);
+        initializationError(L"Failed to initialize RenderQuad");
         return false;
     }
     m_renderQuad->SetRenderLocation(10, 10);
@@ -564,7 +591,11 @@ m_renderer = new Renderer(
 	m_sceneManager.SpawnSprite(m_direct3D->GetDevice(), m_direct3D->GetDeviceContext(), "assets/texture/sprite_test.png", 0, 0, 0, 1, 1);
 
 
+    if (m_battleOptions && !PrepareBattleQa())
+        return false;
     initializationGuard.committed = true;
+    if (m_battleOptions)
+        return true;
     m_weaponQA = std::wcsstr(GetCommandLineW(), L"--weapon-qa") != nullptr;
     m_weaponDemo = m_weaponQA || std::wcsstr(GetCommandLineW(), L"--weapon-demo") != nullptr;
     const bool combatArena =
@@ -572,7 +603,7 @@ m_renderer = new Renderer(
     if (m_weaponDemo || combatArena)
     {
         // Удобный воспроизводимый вход для проверки тактики и CI-прогона.
-        const char* demoScene = combatArena ? "CombatTrainingGround.json"
+        const char* demoScene = combatArena ? SceneManager::CombatArenaFilename
             : fs::exists("Weapon_IK_Demo.json") ? "Weapon_IK_Demo.json" : "scene.json";
         if (!m_sceneManager.LoadScene(demoScene, m_direct3D->GetDevice(), m_direct3D->GetDeviceContext()))
             return false;
@@ -596,6 +627,11 @@ void ApplicationClass::Shutdown()
     if (m_isShutdown)
         return;
     m_isShutdown = true;
+    if (m_battleOptions)
+    {
+        m_battleDiagnostics.reset();
+        NpcNavMeshSystem::SetBattleClock(-1.0);
+    }
 
     m_jobSystem.Shutdown();
     m_jobSystem.ExecuteMainThreadJobs();
@@ -1024,6 +1060,7 @@ void ApplicationClass::UpdateNpcWeaponVisuals()
 
 bool ApplicationClass::Frame(float dt)
 {
+    if (m_battleOptions) dt = BeginBattleQaTick();
     if (m_weaponDemo) UpdateWeaponQAInput();
     if (m_weaponQA) dt = 1.0f / 60.0f;
     // DebugHud uses unscaled frame time, so a temporary message also disappears
@@ -1077,7 +1114,10 @@ bool ApplicationClass::Frame(float dt)
     }
     m_wasF6Down = f6Down;
 
-   if (f5Down && !m_wasF5Down)
+   // The arena menu queues this for the next frame, after scene loading. It
+   // goes through the same player, camera and simulation setup as F5.
+   const bool startArenaPlay = std::exchange(m_startArenaPlay, false);
+   if ((f5Down && !m_wasF5Down) || startArenaPlay)
 {
     if (m_engineMode == EngineMode::Editor)
     {
@@ -1088,7 +1128,8 @@ bool ApplicationClass::Frame(float dt)
             m_worldEventLog.Clear();
             m_triggerZoneSystem.Reset();
             m_interactionSystem.CloseOpenedEntity();
-            m_cameraController.EnterPlayMode();
+            if (!m_battleOptions)
+                m_cameraController.EnterPlayMode();
             auto& registry = m_sceneManager.GetECSRegistry();
             const Entity player = m_gameplayController.GetPlayerEntity();
             m_loadedWeaponProfiles.clear();
@@ -1155,6 +1196,10 @@ bool ApplicationClass::Frame(float dt)
     static auto previousLogicView = CameraController::PlayViewMode::ThirdPerson;
     if (!isPlayMode) NpcSimulationStudio::enabled = false;
     const bool logicStudio = isPlayMode && NpcSimulationStudio::enabled;
+    const bool animationStudio = isPlayMode && !logicStudio &&
+        m_editorUI.IsAnimationStudioOpen();
+    const Entity animationStudioTarget = animationStudio
+        ? m_editorUI.GetAnimationStudioTarget() : INVALID_ENTITY;
     if (logicStudio != wasLogicStudio)
     {
         if (logicStudio)
@@ -1291,6 +1336,15 @@ bool ApplicationClass::Frame(float dt)
             timer.SetTimeScale(oldScale);
             timer.SetPaused(oldPause);
         }
+        else if (animationStudio)
+        {
+            // Animation Studio owns a separate preview clock. Freeze the whole
+            // gameplay tick, including NPC decisions, Bullet and combat timers.
+            const bool oldPause = timer.IsPaused();
+            timer.SetPaused(true);
+            simulationDeltaTime = timer.Update(dt);
+            timer.SetPaused(oldPause);
+        }
         else simulationDeltaTime = timer.Update(dt);
         if (logicStudio)
         {
@@ -1300,17 +1354,7 @@ bool ApplicationClass::Frame(float dt)
             {
                 auto& simRegistry = m_sceneManager.GetECSRegistry();
                 const Entity simPlayer = m_gameplayController.GetPlayerEntity();
-                if (auto* transform = simRegistry.GetComponent<TransformComponent>(simPlayer))
-                {
-                    transform->position = NpcSimulationStudio::targetPosition;
-                    if (auto* controller = simRegistry.GetComponent<CharacterController>(simPlayer);
-                        controller && controller->controller)
-                    {
-                        controller->controller->warp(btVector3(transform->position.x,
-                            transform->position.y+controller->capsuleCenterOffsetY, transform->position.z));
-                        controller->lastSyncedPosition = transform->position;
-                    }
-                }
+                MoveDebugCharacter(simRegistry, simPlayer, NpcSimulationStudio::targetPosition);
                 NpcSimulationStudio::moveTarget = false;
             }
 
@@ -1348,6 +1392,7 @@ bool ApplicationClass::Frame(float dt)
                     event.source = debugDamage.source;
                     event.damageAmount = debugDamage.amount;
                     event.damageType = debugDamage.type;
+                    event.bodyPart = debugDamage.bodyPart;
                     if (const auto* transform = simRegistry.GetComponent<TransformComponent>(debugDamage.target))
                         event.hit_position = transform->position;
                     event.hit_normal = { 0.0f, 1.0f, 0.0f };
@@ -1476,6 +1521,8 @@ bool ApplicationClass::Frame(float dt)
         //    не имеет права перехватывать управление.
         // Один общий шаг таймеров до любых попыток стрельбы игрока и NPC.
         WeaponSystem::UpdateTimers(m_sceneManager.GetECSRegistry(), simulationDeltaTime);
+        // Инициируем и согласуем задачи до StateSystem. В этом же кадре
+        // исполнитель получит последнее назначение ремонта или боевой позиции.
         m_npcUtilitySystem.Update(
             m_sceneManager.GetECSRegistry(), simulationDeltaTime);
 
@@ -1500,6 +1547,10 @@ bool ApplicationClass::Frame(float dt)
             m_physicsDebugRenderer,
             m_physicsDebugSettings);
 
+        // У отряда есть доступ только к уже состоявшимся личным наблюдениям.
+        // Индивидуальный запрос укрытий ниже получит роль в этом же тике.
+        NpcSquadCombatSystem::Update(m_sceneManager.GetECSRegistry(), simulationDeltaTime);
+
         // 4. Индивидуальный слой укрытий работает независимо от наличия отряда.
         // Он только выбирает точку; движение выполняется следующим StateSystem.
         NpcCoverSystem::Update(
@@ -1514,18 +1565,6 @@ bool ApplicationClass::Frame(float dt)
             m_sceneManager.GetECSRegistry(),
             PhysicsWorld::Get().GetWorld(),
             timer.GetTotalSeconds());
-
-        // -----------------------------------------------------------------
-        // ГРУППОВАЯ ТАКТИКА НАМЕРЕННО ОТКЛЮЧЕНА.
-        // -----------------------------------------------------------------
-        // Текущие короткие очереди, бег, перезарядка за стеной и
-        // смена плохого укрытия — это решения ОДНОГО NPC. Они не
-        // назначают suppressor/flanker и не обмениваются скрытыми данными.
-        // Когда индивидуальный цикл станет стабильным, этот вызов можно
-        // вернуть как отдельный слой «прикрывающий + перебегающий».
-        // NpcSquadCombatSystem::Update(
-        //     m_sceneManager.GetECSRegistry(), simulationDeltaTime,
-        //     PhysicsWorld::Get().GetWorld());
 
         // 5. StateSystem: исполняет ручную команду или решение Utility AI. Здесь
         //    строится маршрут через комнаты/двери и заполняется CharacterMovement.
@@ -1587,6 +1626,13 @@ bool ApplicationClass::Frame(float dt)
         }
         m_particleSystem.Update(simulationDeltaTime, m_physicsDebugRenderer);
        
+    }
+    else if (animationStudio && animationStudioTarget != INVALID_ENTITY)
+    {
+        // The selected pose still needs its clip selection refreshed while
+        // gameplay is paused. No other character receives an animation tick.
+        AnimationController::Update(m_sceneManager.GetECSRegistry(),
+            dt, animationStudioTarget);
     }
 
     // =====================================================
@@ -1657,7 +1703,8 @@ bool ApplicationClass::Frame(float dt)
     m_sceneManager.UpdateAll(
         isPlayMode ? simulationDeltaTime : 0.0f,
         m_gameplayController.GetPlayerEntity(),
-        m_camera.get(), PhysicsWorld::Get().GetWorld());
+        m_camera.get(), PhysicsWorld::Get().GetWorld(),
+        animationStudioTarget, animationStudio ? dt : 0.0f);
     m_sceneManager.UpdateLights();
 
     m_camera->Render();
@@ -1793,10 +1840,17 @@ bool ApplicationClass::Frame(float dt)
             m_jobSystem,
             m_physicsDebugRenderer, m_physicsDebugSettings,
             weaponShotRayValid ? &weaponShotRay : nullptr);
+        // Огневой шаг читает движение и оружейную позу после их обновления.
+        // Поставленный здесь урон попадёт в следующую обработку очереди.
         NpcRangedCombatSystem::Update(m_sceneManager.GetECSRegistry(),
             PhysicsWorld::Get().GetWorld(), m_damageSystem, m_direct3D->GetDevice(),
             m_jobSystem, m_physicsDebugRenderer, m_physicsDebugSettings);
     }
+
+    // Batch mode exercised the same decisions, Bullet, pose and shot systems.
+    // Keep model resources on D3D11 but skip all scene rendering and Present.
+    if (m_battleOptions)
+        return simulationRunning && FinishBattleQaTick();
 
     // =====================================================
     // 6. Debug visualizer
@@ -1841,6 +1895,48 @@ bool ApplicationClass::Frame(float dt)
         m_editorUI.GetSelectedType() == EditorUI::SelectedType::Object)
     {
         selectedEntity = m_editorUI.GetSelectedEntity();
+    }
+
+    if (NpcSimulationStudio::drawBodyZones && m_physicsDebugRenderer)
+    {
+        auto& registry = m_sceneManager.GetECSRegistry();
+        const Entity subject = isPlayMode && NpcSimulationStudio::inspectedNpc != INVALID_ENTITY
+            ? NpcSimulationStudio::inspectedNpc : selectedEntity;
+        const auto* vitals = registry.GetComponent<CharacterVitalsComponent>(subject);
+        const auto* transform = registry.GetComponent<TransformComponent>(subject);
+        if (vitals && transform)
+        {
+            const auto* movement = registry.GetComponent<CharacterMovement>(subject);
+            const auto* controller = registry.GetComponent<CharacterController>(subject);
+            const auto& layout = vitals->body.layout;
+            const float height = movement && movement->isCrouching
+                ? layout.crouchedHeight : layout.standingHeight;
+            const auto rotation = XMMatrixRotationX(transform->rotation.x) *
+                XMMatrixRotationY(transform->rotation.y) * XMMatrixRotationZ(transform->rotation.z);
+            constexpr int edges[][2] = {{0,1},{0,2},{0,4},{1,3},{1,5},{2,3},
+                {2,6},{3,7},{4,5},{4,6},{5,7},{6,7}};
+            for (const auto& zone : CharacterBodyZones(layout, height,
+                controller ? controller->capsuleRadius : 0.4f))
+            {
+                XMFLOAT3 corners[8]{};
+                for (int i = 0; i < 8; ++i)
+                {
+                    const XMFLOAT3 local{(i & 1) ? zone.maximum.x : zone.minimum.x,
+                        (i & 2) ? zone.maximum.y : zone.minimum.y,
+                        (i & 4) ? zone.maximum.z : zone.minimum.z};
+                    XMStoreFloat3(&corners[i], XMVectorAdd(XMVector3TransformNormal(
+                        XMLoadFloat3(&local), rotation), XMLoadFloat3(&transform->position)));
+                }
+                std::vector<XMFLOAT3> lines;
+                lines.reserve(24);
+                for (const auto& edge : edges)
+                {
+                    lines.push_back(corners[edge[0]]);
+                    lines.push_back(corners[edge[1]]);
+                }
+                m_physicsDebugRenderer->AddNavigationLines(lines, zone.color, 0.001f);
+            }
+        }
     }
 
     PhysicsDebugSettings framePhysicsDebugSettings = m_physicsDebugSettings;
@@ -2000,6 +2096,7 @@ bool ApplicationClass::Frame(float dt)
 
                 drawQueryPairs(tactical->dynamicCoverRejectedRays,
                     XMFLOAT4{ 1.0f, 0.12f, 0.08f, 0.75f });
+                drawQueryPairs(tactical->currentProtectionRays, DirectX::XMFLOAT4(0.2f, 0.8f, 1.0f, 1.0f));
                 drawQueryPairs(tactical->dynamicCoverPeekRays,
                     XMFLOAT4{ 0.10f, 0.75f, 1.0f, 0.80f });
                 drawQueryPairs(tactical->dynamicCoverAcceptedRays,
@@ -2197,6 +2294,9 @@ bool ApplicationClass::Frame(float dt)
         hudStats.timeScale = timer.GetTimeScale();
 
         GameHudContext hudContext;
+        hudContext.showObserverRadio = observerFreeFly;
+        hudContext.russianRadio = NpcSimulationStudio::russianInterface;
+        hudContext.observedNpc = logicStudio ? NpcSimulationStudio::inspectedNpc : INVALID_ENTITY;
         hudContext.interactionBinding =
             m_gameplayInputSystem.GetBindingLabel(GameAction::Interact);
         hudContext.useWeaponCrosshair = weaponCrosshairValid;
@@ -2501,6 +2601,49 @@ void ApplicationClass::ProcessEditorRequests()
                 m_direct3D->GetDevice(), m_direct3D->GetDeviceContext());
         }
     }
+
+    const auto arenaAction = m_editorUI.ConsumeArenaAction();
+    using ArenaAction = EditorUI::ArenaAction;
+    if (arenaAction == ArenaAction::None)
+        return;
+
+    auto* device = m_direct3D->GetDevice();
+    auto* context = m_direct3D->GetDeviceContext();
+    if (arenaAction == ArenaAction::Open || arenaAction == ArenaAction::Run)
+    {
+        // Run starts the current arena if it was edited or populated in this
+        // session. Open is the explicit reset to the bundled scenario.
+        const bool run = arenaAction == ArenaAction::Run;
+        const bool load = !run || !m_sceneManager.IsCombatArenaLoaded();
+        if (load)
+        {
+            m_editorUI.CloseSocketStudio(m_sceneManager);
+            if (!m_sceneManager.LoadScene(SceneManager::CombatArenaFilename, device, context))
+            {
+                m_editorUI.ReportArenaAction("Could not open the training arena.");
+                return;
+            }
+            NpcSimulationStudio::ClearHistory();
+            m_loadedWeaponProfiles.clear();
+            // The editor's default camera starts inside the arena's south
+            // approach wall. Show the full layout when opening a fresh arena.
+            m_camera->SetPosition(0.0f, 21.0f, -28.0f);
+            m_camera->SetRotation(32.0f, 0.0f, 0.0f);
+        }
+        m_cameraController.SetPlayViewMode(CameraController::PlayViewMode::ThirdPerson);
+        m_startArenaPlay = run;
+        m_editorUI.ReportArenaAction(run ? "Starting training arena." : "Training arena opened.",
+            INVALID_ENTITY, load);
+        return;
+    }
+
+    using ArenaCharacter = SceneManager::ArenaCharacter;
+    const auto kind = arenaAction == ArenaAction::SpawnPlayer ? ArenaCharacter::Player
+        : arenaAction == ArenaAction::SpawnIridian ? ArenaCharacter::Iridian
+        : ArenaCharacter::Sirius;
+    std::string status;
+    const Entity spawned = m_sceneManager.SpawnArenaCharacter(kind, device, context, status);
+    m_editorUI.ReportArenaAction(status, spawned);
 }
 // ============================================================================
 // SpawnObjectFromRequest
@@ -3542,3 +3685,4 @@ void ApplicationClass::UpdateCameraControlMode()
     }
 }
 #include "WeaponGameQA.inl"
+#include "NpcBattleQA.inl"

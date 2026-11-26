@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "NPCComponents.h"
+#include "Gameplay/AI/NpcBattleTelemetry.h"
 
 // Результат одного узкого решения: требуется ли NPC прямо сейчас искать укрытие.
 // Структура специально хранит причину — любой новый тактический модуль должен
@@ -31,31 +32,23 @@ class NpcTacticalDecisionSystem
 {
 public:
     // Обновляет activeStyle только по данным, которые NPC действительно знает.
-    // threatPosition должна быть последней подтверждённой позицией, а не текущим
-    // Transform скрытого противника.
+    // Входы берутся из личной памяти и текущего подтверждённого наблюдения.
     static void UpdateStyle(
         NpcTacticalComponent& tactical,
         const DirectX::XMFLOAT3& npcPosition,
-        const DirectX::XMFLOAT3& threatPosition,
-        float deltaTime)
+        const NPCCombatComponent& contact,
+        Entity npc,
+        NpcState state)
     {
-        const float dx = threatPosition.x - npcPosition.x;
-        const float dz = threatPosition.z - npcPosition.z;
+        const float dx = contact.lastKnownPosition.x - npcPosition.x;
+        const float dz = contact.lastKnownPosition.z - npcPosition.z;
         const float threatDistance = std::sqrt(dx * dx + dz * dz);
 
-        // Положительное значение означает, что последняя известная позиция
-        // угрозы стала ближе. Это оценка между наблюдениями, а не всезнание.
-        if (tactical.hasThreatDistanceSample && deltaTime > 0.0001f)
-        {
-            tactical.enemyClosingSpeed =
-                (tactical.lastThreatDistance - threatDistance) / deltaTime;
-        }
-        else
-        {
-            tactical.enemyClosingSpeed = 0.0f;
-            tactical.hasThreatDistanceSample = true;
-        }
-        tactical.lastThreatDistance = threatDistance;
+        // Радиальная скорость измеряется по движению видимой цели. Шаг
+        // самого NPC и скачок между разными целями больше не означают натиск.
+        tactical.enemyClosingSpeed = contact.targetVisible && threatDistance > 0.001f
+            ? -(contact.lastSeenVelocity.x * dx + contact.lastSeenVelocity.z * dz) / threatDistance
+            : 0.0f;
 
         // Ручная настройка автора всегда имеет приоритет над Auto.
         if (tactical.selectedStyle != NpcTacticalStyle::Auto)
@@ -132,6 +125,16 @@ public:
         tactical.tacticCommitTimer = (std::max)(
             1.0f,
             tactical.tacticCommitDuration);
+        if (NpcBattleTelemetry::active)
+        {
+            // Style selection uses ordered rules. The choices are recorded
+            // with null scores so the report does not invent a Utility value.
+            NpcBattleTelemetry::RecordDecision({
+                npc, state, "tactical_style", NpcTacticalStyleName(desiredStyle),
+                reason, "Apply style during the commitment window", "style_committed",
+                "ordered_rules", {{"Balanced", true}, {"Assault", true}, {"Defensive", true}}
+            });
+        }
     }
 
     // Решает только необходимость укрытия. Поиск самой точки выполняет
@@ -140,6 +143,11 @@ public:
         const NpcTacticalComponent& tactical,
         const CharacterVitalsComponent& vitals)
     {
+        // Local injuries are known to the NPC without disclosing enemy data.
+        // Significant impairment requests protection even for an assault style.
+        if (vitals.body.NeedsProtection(vitals.maxHealth))
+            return {true, "Injuries require a protected position"};
+
         // Оборонительный NPC старается заранее иметь защищённую позицию.
         if (tactical.activeStyle == NpcTacticalStyle::Defensive)
         {
@@ -176,5 +184,18 @@ public:
                 ? "Сбалансированный NPC получил сигнал угрозы"
                 : "Нет недавнего входящего огня"
         };
+    }
+    static bool IsVisibleTargetApproaching(
+        const DirectX::XMFLOAT3& ourPosition,
+        const NPCCombatComponent& combat)
+    {
+        if (!combat.targetVisible)
+            return false;
+
+        const float dx = ourPosition.x - combat.lastKnownPosition.x;
+        const float dz = ourPosition.z - combat.lastKnownPosition.z;
+
+        return dx * combat.lastSeenVelocity.x
+            + dz * combat.lastSeenVelocity.z > 0.0f;
     }
 };

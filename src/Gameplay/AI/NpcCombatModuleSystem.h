@@ -4,6 +4,7 @@
 #include "../../ECS/ECSRegistry.h"
 #include "NpcCombatModules.h"
 #include "NpcCoverLifecycle.h"
+#include "NpcEngagementPosition.h"
 #include "NpcNavMeshSystem.h"
 
 // Применяет только ГРАНИЦЫ между модулями. Автоматические решения остаются в
@@ -79,6 +80,10 @@ public:
                         NpcCombatModuleBit(NpcCombatModule::Engagement)) &&
                     !modules.IsOperational(NpcCombatModule::Engagement))
                 {
+                    // Выключенный Engagement не должен оставлять скрытую
+                    // фиксацию старой огневой позиции. Очистку выполняет тот же
+                    // модуль жизненного цикла, который использует StateSystem.
+                    NpcEngagementPosition::Release(tactical);
                     if (brain && brain->state == NpcState::Attacking)
                     {
                         brain->state =
@@ -131,13 +136,9 @@ public:
                             : tactical->selectedStyle;
                     tactical->tacticCommitTimer = 0.0f;
                     tactical->enemyClosingSpeed = 0.0f;
-                    tactical->hasThreatDistanceSample = false;
                     tactical->tacticReason =
                         "Automatic tactics module is disabled";
                 }
-
-                if (!modules.squadTactics && tactical)
-                    tactical->role = NpcSquadRole::None;
 
                 modules.TickDebugOverride(deltaTime);
 

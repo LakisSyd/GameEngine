@@ -51,6 +51,9 @@ struct GameHudContext
     std::string notification;
     bool notificationSuccess = true;
     Entity openedNpc = INVALID_ENTITY;
+    bool showObserverRadio = false;
+    bool russianRadio = false;
+    Entity observedNpc = INVALID_ENTITY;
 };
 
 class GameHud
@@ -164,6 +167,9 @@ public:
 
         DrawCrewStatus(text, stats);
 
+        if (context.showObserverRadio && !m_showEventLog)
+            DrawObserverRadio(text, registry, context, screenWidth, screenHeight);
+
         if (!context.notification.empty() && !m_showEventLog)
         {
             DrawNotification(
@@ -207,6 +213,40 @@ public:
     }
 
 private:
+
+    // Spectator subtitles only. Prefer the selected NPC's pair; when no member
+    // is selected show the most recent exchange, with a stable tie-break on ID.
+    static void DrawObserverRadio(DWriteTextSystem& text, ECSRegistry& registry,
+        const GameHudContext& context, float screenWidth, float screenHeight)
+    {
+        Entity speaker = INVALID_ENTITY;
+        const NpcSquadRadio* newest = nullptr;
+        registry.ForEach<NpcTacticalComponent>([&](Entity npc, const NpcTacticalComponent& tactical)
+        {
+            const auto& radio = tactical.radio;
+            if (radio.remaining <= 0.0f || !registry.HasComponent<ActiveComponent>(npc))
+                return;
+            if (context.observedNpc != INVALID_ENTITY && npc != context.observedNpc &&
+                radio.peer != context.observedNpc)
+                return;
+            if (!newest || radio.remaining > newest->remaining ||
+                (radio.remaining == newest->remaining && npc < speaker))
+            {
+                newest = &radio;
+                speaker = npc;
+            }
+        });
+        if (!newest || screenWidth < 100.0f)
+            return;
+        const std::wstring caption = L"NPC " + std::to_wstring(speaker) + L" → NPC " +
+            std::to_wstring(newest->peer) + L"   " + Utf8ToWide(newest->Text(context.russianRadio));
+        const float width = (std::min)(420.0f, screenWidth - 24.0f);
+        const float x = (screenWidth - width) * 0.5f;
+        const float y = (std::max)(4.0f, screenHeight * 0.74f);
+        text.DrawFilledRect(x, y, width, 31.0f, D2D1::ColorF(0.02f, 0.03f, 0.04f, 0.85f));
+        text.DrawSmallTextLineColor(caption.c_str(), x + 12.0f, y + 6.0f,
+            width - 24.0f, D2D1::ColorF(0.94f, 0.96f, 0.96f));
+    }
 
     static const RoomComponent* FindPlayerRoom(
         ECSRegistry& registry,

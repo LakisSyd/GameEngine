@@ -85,6 +85,9 @@ struct NpcNavMeshDebugDrawSettings
 namespace NpcNavMeshSystem
 {
 #if NPC_NAVMESH_ENABLED
+    // Negative seconds restore the desktop clock. Batch runs use the same
+    // deadlines for geometry refresh and dynamic-obstacle side retention.
+    void SetBattleClock(double seconds);
     // Возвращает true и следующую локальную точку пути, если Detour смог
     // построить путь внутри currentRoom либо по отмеченным поверхностям сцены,
     // если currentRoom == INVALID_ENTITY. false НЕ считается фатальной ошибкой:
@@ -101,12 +104,14 @@ namespace NpcNavMeshSystem
     // Проецирует желаемую точку на тот же связный остров NavMesh, где стоит NPC.
     // Wander проверяет так случайную цель до начала движения и не пытается
     // бесконечно идти в мебель или за пределы голубой проходимой поверхности.
+    // Optional route contains the actual Detour corners from the same query.
     bool FindReachablePoint(
         ECSRegistry& registry,
         Entity currentRoom,
         const DirectX::XMFLOAT3& start,
         const DirectX::XMFLOAT3& desiredPoint,
-        DirectX::XMFLOAT3& outPoint);
+        DirectX::XMFLOAT3& outPoint,
+        std::vector<DirectX::XMFLOAT3>* route = nullptr);
 
     // Динамические предметы не запекаются в Recast: иначе сетку пришлось бы
     // перестраивать каждый кадр. Вместо этого функция прогнозирует ближайший
@@ -131,6 +136,7 @@ namespace NpcNavMeshSystem
     // Возвращает общие переключатели отладочной отрисовки по ссылке.
     NpcNavMeshDebugDrawSettings& GetDebugDrawSettings();
 #else
+    inline void SetBattleClock(double) {}
     inline bool FindNextWaypoint(
         ECSRegistry&,
         Entity,
@@ -148,7 +154,8 @@ namespace NpcNavMeshSystem
         Entity,
         const DirectX::XMFLOAT3&,
         const DirectX::XMFLOAT3&,
-        DirectX::XMFLOAT3&)
+        DirectX::XMFLOAT3&,
+        std::vector<DirectX::XMFLOAT3>* = nullptr)
     {
         return false;
     }

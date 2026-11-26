@@ -72,15 +72,22 @@ public:
                      brain->state == NpcState::Searching || brain->state == NpcState::Attacking);
 
                 const bool shouldFaceCombatAttention = followsCombatMemory &&
-                    NpcCombatDecisionRules::ShouldFaceCombatAttention(
+                    (NpcCombatDecisionRules::ShouldFaceCombatAttention(
                         brain->state,
                         movement.isMoving,
-                        tactical && tactical->movingToPeek);
+                        tactical && tactical->movingToPeek) ||
+                     (tactical && NpcCombatModuleOperational(modules, NpcCombatModule::Engagement) &&
+                        NpcCombatModuleOperational(modules, NpcCombatModule::MovingFire) &&
+                        NpcCombatDecisionRules::CanUseMovingFire(brain->state, combat->targetVisible, movement)));
 
                 if (shouldFaceCombatAttention)
                 {
-                    const DirectX::XMFLOAT3 attention{combat->lastKnownPosition.x-transform->position.x,
-                        0.0f, combat->lastKnownPosition.z-transform->position.z};
+                    // Во время короткой потери контакта смотрим на край,
+                    // где видели часть модели, а не на скрытый центр капсулы.
+                    const auto& point = combat->IsRecheckingContact()
+                        ? combat->visibleAimPoint : combat->lastKnownPosition;
+                    const DirectX::XMFLOAT3 attention{
+                        point.x - transform->position.x, 0.0f, point.z - transform->position.z};
                     if (attention.x*attention.x+attention.z*attention.z > 0.000001f)
                     {
                         dir = attention;
@@ -98,6 +105,18 @@ public:
                     // неподвижного NPC. Это лишь направление: NpcCombatSystem
                     // всё ещё обязан подтвердить цель лучом зрения.
                     dir = tactical->incomingFireDirection;
+                    hasFacingDirection = true;
+                }
+                else if (brain && combat && tactical && modules && modules->perception &&
+                    !brain->command.IsActive() && !combat->targetVisible &&
+                    !combat->hasLastKnownPosition && tactical->squadHintTime > 0.0f &&
+                    (brain->state == NpcState::Idle || brain->state == NpcState::Wandering ||
+                        brain->state == NpcState::Patrolling))
+                {
+                    // Сообщение задаёт только направление взгляда. В следующем
+                    // кадре собственный сектор обзора и лучи снова проверят цель.
+                    dir = {tactical->squadHintPosition.x - transform->position.x, 0.0f,
+                        tactical->squadHintPosition.z - transform->position.z};
                     hasFacingDirection = true;
                 }
                 if (!hasFacingDirection)

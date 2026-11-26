@@ -212,7 +212,7 @@ struct NpcCoverPointComponent
     // true разрешает также проверить -peekOffset. Это нужно для
     // длинной стены, из-за которой можно безопасно выйти к любому краю.
     bool allowOppositePeek = false;
-    // Высота луча проверки защиты над Transform.position, в метрах мира.
+    // Авторская минимальная высота защиты над Transform.position, в метрах мира.
     float protectionHeight = 1.35f;
     // Подсказывает AnimationController, что за этим укрытием нужна поза сидя.
     bool crouched = true;
@@ -266,9 +266,36 @@ struct NpcPatrolComponent
 enum class NpcSquadRole
 {
     None,       // Роль ещё не назначена или NPC не входит в боевую группу.
-    Suppressor, // Удерживает внимание короткими очередями.
-    Flanker     // Выбирает укрытие сбоку от направления на игрока.
+    Suppressor, // Предпочитает короткую смену позиции и обычный огонь с места.
+    Flanker     // Среди пригодных укрытий предпочитает свободное место в стороне от напарника.
 };
+
+// Short-lived presentation of a real exchange. Perception never reads this state.
+struct NpcSquadRadio
+{
+    enum class Line { None, Acknowledge, VisualContact };
+    Line line = Line::None;
+    Entity peer = INVALID_ENTITY;
+    float remaining = 0.0f;
+    float cooldown = 0.0f;
+
+    const char* Text(bool russian) const
+    {
+        if (line == Line::Acknowledge) return russian ? "Принял." : "Copy.";
+        if (line == Line::VisualContact) return russian ? "Вижу противника." : "I see an opponent.";
+        return "";
+    }
+};
+
+inline const char* NpcSquadRoleName(NpcSquadRole role)
+{
+    switch (role)
+    {
+    case NpcSquadRole::Suppressor: return "suppressor";
+    case NpcSquadRole::Flanker: return "flanker";
+    default: return "none";
+    }
+}
 
 // Индивидуальный стиль боя. Это НЕ роль в отряде: два врага могут выбирать
 // разные стили, ничего не сообщая друг другу.
@@ -315,6 +342,22 @@ struct NpcTacticalComponent
 		right,      // NPC стоит за укрытием и выглядывает вправо.
     };
 
+    // Зафиксированная индивидуальная боевая позиция.
+    // Она не связана с отрядом и принадлежит только этому NPC.
+    DirectX::XMFLOAT3 engagementAnchor = { 0.0f, 0.0f, 0.0f };
+    bool hasEngagementAnchor = false;
+
+    // Сколько ещё NPC обязан придерживаться выбранной позиции.
+    float positionCommitTimer = 0.0f;
+
+    // Минимальное время удержания позиции после начала огневого контакта.
+    float positionCommitDuration = 4.0f;
+
+    // Насколько далеко NPC в будущем сможет отклониться от закреплённой
+    // позиции, прежде чем исполнитель движения вернёт его обратно.
+    // Пока базовое удержание пассивное: StateSystem полностью останавливает NPC.
+    float engagementAnchorRadius = 1.25f;
+
     PeekSide peekState = PeekSide::none;
 
 	bool isPeeking = false; //Выглядывает ли NPC в данный момент из-за укрытия
@@ -337,14 +380,25 @@ struct NpcTacticalComponent
     float tacticCommitTimer = 0.0f;
     // Диагностика автоматического выбора для Studio и журнала.
     std::string tacticReason = "Начальная сбалансированная тактика";
-    float lastThreatDistance = 0.0f;
-    bool hasThreatDistanceSample = false;
     float enemyClosingSpeed = 0.0f;
-    // Номер группы. Бойцы с одинаковым squadId обмениваются последней
-    // подтверждённой позицией цели и распределяют роли.
+    // Положительный номер отряда действует только внутри одной фракции.
     int squadId = 1;
-    // Текущая роль в группе; назначается координатором во время игры.
+    // Далее только runtime. Изменение фракции или номера отвязывает прежние сведения.
     NpcSquadRole role = NpcSquadRole::None;
+    FactionId squadActiveFaction = FactionId::Neutral;
+    int squadActiveId = 0;
+    Entity squadBuddy = INVALID_ENTITY;
+    NpcSquadRadio radio;
+    bool waitingForSquadReload = false;
+    // Зафиксированная на начало тика точка ожидания напарника, если он уже
+    // занял или выбрал укрытие. До назначения используется его позиция.
+    DirectX::XMFLOAT3 squadBuddyAnchor{};
+    // Сообщение относится к одной точке в момент наблюдения. Получатель
+    // может повернуться к ней, но не получает Entity цели или права стрелять.
+    Entity squadHintSource = INVALID_ENTITY;
+    DirectX::XMFLOAT3 squadHintPosition{};
+    float squadHintTime = 0.0f;
+    float squadHintCooldown = 0.0f;
     // Entity авторской Cover Point, закреплённой за этим NPC. INVALID_ENTITY
     // означает, что точка не занята или используется временный фланг.
     Entity reservedCover = INVALID_ENTITY;
@@ -369,12 +423,30 @@ struct NpcTacticalComponent
     float decisionInterval = 0.45f;
     // Сколько выходов к peekPosition закончились получением урона.
     int failedPeekCount = 0;
-    // Общее число законченных выходов из текущего укрытия. Даже полностью
-    // безопасная позиция не должна превращаться в бесконечный тир из одного
-    // угла: после нескольких циклов NPC меняет линию огня.
+    // Число выходов с фактическим выстрелом из текущего укрытия.
+    // Служит для ритма повторных выходов и диагностики. Само по себе
+    // не заставляет покидать работающую позицию.
     int completedPeekCount = 0;
     // После возвращения за стену нужно выбрать другую Cover Point.
     bool coverChangeRequested = false;
+    // Подтверждает, что текущий выход к peekPosition принёс настоящий выстрел.
+    // Один лишь истёкший таймер больше не считается полезным peek-циклом.
+    bool firedFromCurrentPeek = false;
+
+    // A failed opening is remembered separately from its waiting point. The
+    // same wall can remain useful while that particular opening is watched.
+    DirectX::XMFLOAT3 blockedPeekPosition{};
+    float blockedPeekTime = 0.0f;
+    int ineffectivePeekCount = 0;
+    bool localCoverChangeRequested = false;
+    float localRepositionCooldown = 0.0f;
+    float localRepositionWindow = 0.0f;
+    int localRepositionAttempts = 0;
+    int localRepositions = 0;
+    float pendingPeekDelay = 0.0f;
+    // Первое подтверждение нового укрытия ещё не сопровождалось выходом к краю.
+    bool firstPeekPending = false;
+    int protectedReloads = 0;
 
     // Обратный таймер до следующего тактического решения.
     float decisionTimer = 0.0f;
@@ -401,6 +473,7 @@ struct NpcTacticalComponent
     // Однокадровый неудачный raycast не должен мгновенно выбрасывать NPC из
     // укрытия. Таймер накапливает только непрерывную потерю защиты.
     float coverValidationFailureTime = 0.0f;
+    float coverValidationCooldown = 0.0f;
     float coverValidationGraceDuration = 0.75f;
     // Оставшееся время текущей фазы «спрятан/выглянул».
     float phaseTimer = 0.0f;
@@ -450,13 +523,38 @@ struct NpcTacticalComponent
     float contactLostTime = 0.0f;
     // Диагностический флаг: все проверенные Cover Point оказались плохими.
     bool noSuitableCover = false;
+    // Runtime: короткое перемещение без брони укрытия, когда каждый путь к
+    // настоящей защите проходит через подтверждённый контакт с противником.
+    bool coverSeparationActive = false;
+    DirectX::XMFLOAT3 coverSeparationTarget{};
+    Entity coverSeparationEnemy = INVALID_ENTITY;
+    int coverSeparationAttempts = 0;
+    float coverSeparationCooldown = 0.0f;
     // Почему точки укрытия не прошли фильтр на последнем выборе.
     int coverRejectedProtection = 0;
     int coverRejectedSight = 0;
     int coverRejectedPath = 0;
+    int coverRejectedContactRoute = 0;
+    int coverRejectedLongRoute = 0;
+    bool travellingToAssignedCover = false;
+    float coverRouteCheckTimer = 0.0f;
+    int coverTravelHits = 0;
+    float lastCoverRouteLength = 0.0f;
+    float injuryCaution = 0.0f;
+    const char* lastCoverRouteDecision = "Not evaluated";
     // Линии существуют только для отладки текущего последнего поиска.
     // Каждая пара соседних точек — один отрезок. Красные кандидаты не прошли
     // защиту/путь, голубые проверяют peek, зелёный показывает победителя.
+    bool coverFireUnavailable = false;
+    float coverSearchMilliseconds = 0.0f;
+    unsigned long long coverSearchRaycasts = 0;
+    int coverCandidatesChecked = 0;
+    float currentPositionScore = 0.0f;
+    float selectedPositionScore = 0.0f;
+    float currentBodyProtection[3]{};
+    std::string coverSelectionReason;
+    std::string coverDepartureReason;
+    std::vector<DirectX::XMFLOAT3> currentProtectionRays;
     std::vector<DirectX::XMFLOAT3> dynamicCoverRejectedRays;
     std::vector<DirectX::XMFLOAT3> dynamicCoverPeekRays;
     std::vector<DirectX::XMFLOAT3> dynamicCoverAcceptedRays;
@@ -465,6 +563,9 @@ struct NpcTacticalComponent
     // Runtime-счётчики очереди. Они не сохраняются в сцену.
     int movingBurstShotsRemaining = 0;
     float movingBurstPauseTimer = 0.0f;
+    // Короткая очередь по лично замеченному месту после потери видимости.
+    int suppressionShotsRemaining = 0;
+    bool lastShotWasSuppression = false;
     // NPC уже сделал выстрел с текущего маршрута; помогает завершить фланг.
     bool firedOnRoute = false;
     // Короткая остановка в удачной позиции, чтобы NPC не пробежал её насквозь.
@@ -521,8 +622,63 @@ struct NPCCombatComponent
     std::string rangedStatus; // Причина ожидания/отказа выстрела в дебаг-панели.
     bool targetVisible = false; // Результат проверки зрения в текущем кадре.
     DirectX::XMFLOAT3 visibleAimPoint{}; // Только лично проверенная открытая часть тела.
+    // Временные наблюдения. Они не сохраняются в сцену и принадлежат одной цели.
+    // Запись наблюдения хранит подтверждённые сведения для разных сроков.
+    // Эти таймеры отсчитываются между наблюдениями и не продлевают видимость.
+    float targetRecheckTime = 0.0f;
+    float observedReloadTime = 0.0f;
+
+    void TickTargetObservation(float dt)
+    {
+        if (!std::isfinite(dt) || dt <= 0.0f)
+            return;
+        targetRecheckTime = (std::max)(0.0f, targetRecheckTime - dt);
+        observedReloadTime = (std::max)(0.0f, observedReloadTime - dt);
+    }
+
+    bool IsRecheckingContact() const
+    {
+        return !targetVisible && hasLastKnownPosition && targetRecheckTime > 0.0f;
+    }
+
+    // Keep the last personally observed point for close-route checks during
+    // the same brief occlusion as rechecking. A search plan or squad message
+    // cannot renew this observation, even if it still points at that corner.
+    const DirectX::XMFLOAT3* RecentRouteContact() const
+    {
+        return hasLastKnownPosition && (targetVisible || targetRecheckTime > 0.0f)
+            ? &lastKnownPosition : nullptr;
+    }
+
+    // Вызывается только при открытом луче до кисти. Продолжительность общего
+    // таймера оружия не используется: NPC знает лишь то, что увидел в этом кадре.
+    void ObserveReload(bool reloading)
+    {
+        observedReloadTime = reloading ? 0.9f : 0.0f;
+    }
+
+    // Для выхода считаем нижнюю оценку времени пути и подготовки стойки.
+    // Память о перезарядке лишь ускоряет допустимый короткий выход.
+    bool HasObservedReloadWindow(float travelTime, float aimTime) const
+    {
+        return observedReloadTime >
+            (std::max)(0.0f, travelTime) + (std::max)(0.0f, aimTime);
+    }
+
+    // Прицеливание и признаки перезарядки принадлежат конкретному контакту.
+    // Продолжать уже накопленное прицеливание можно только по прежней цели.
+    void SelectVisibleTarget(Entity observed)
+    {
+        if (targetEntity == observed)
+            return;
+        targetEntity = observed;
+        rangedAimTime = 0.0f;
+        observedReloadTime = 0.0f;
+    }
 
     // Память наблюдения: сюда попадает только то, что NPC действительно видел.
+    // Позиция и скорость принадлежат последнему подтверждённому наблюдению.
+    // Поиск и защита могут пользоваться этой памятью после потери контакта.
     DirectX::XMFLOAT3 lastKnownPosition = { 0.0f, 0.0f, 0.0f };
     bool hasLastKnownPosition = false;
     DirectX::XMFLOAT3 lastSeenVelocity = {};
@@ -565,7 +721,7 @@ struct NPCCombatComponent
     // наблюдений. После повторного обнаружения начинаем измерение заново:
     // перемещение игрока за стеной не должно превращаться в известную скорость.
     void ObserveVisibleTarget(const DirectX::XMFLOAT3& position, float dt,
-        bool continuouslyVisible)
+        bool continuouslyVisible, bool recheckContact = false)
     {
         lastSeenVelocity = {};
         if (continuouslyVisible && hasLastKnownPosition && dt > 0.00001f)
@@ -575,6 +731,7 @@ struct NPCCombatComponent
         }
         lastKnownPosition = position;
         hasLastKnownPosition = true;
+        targetRecheckTime = recheckContact ? 1.25f : 0.0f;
         timeSinceTargetSeen = 0.0f;
         searchPlanReady = false;
         investigatingPrediction = false;
@@ -590,6 +747,8 @@ struct NPCCombatComponent
         targetEntity = INVALID_ENTITY;
         targetVisible = false;
         visibleAimPoint = {};
+        targetRecheckTime = 0.0f;
+        observedReloadTime = 0.0f;
         hasLastKnownPosition = false;
         lastSeenVelocity = {};
         timeSinceTargetSeen = 0.0f;
@@ -783,6 +942,15 @@ struct NpcBrainComponent
     DirectX::XMFLOAT3 wanderAnchor = { 0.0f, 0.0f, 0.0f };
     DirectX::XMFLOAT3 wanderTarget = { 0.0f, 0.0f, 0.0f };
     bool wanderTargetValid = false;
+    // Запоминаем владельца парной точки, чтобы снять её при ручной команде
+    // или выходе напарника из режима поиска. В сцену это поле не записывается.
+    Entity pairWanderBuddy = INVALID_ENTITY;
+    // Runtime: поддержка напарника прерывает случайный патруль, пока действует
+    // его подтверждённое сообщение о контакте. В сцену не сохраняется.
+    bool squadAssistActive = false;
+    DirectX::XMFLOAT3 squadAssistContact{};
+    DirectX::XMFLOAT3 squadAssistBuddyAnchor{};
+    float squadAssistRetryTime = 0.0f;
     // После достижения точки NPC немного стоит, чтобы движение выглядело живее.
     float wanderPauseTimer = 0.0f;
     float wanderRadius = 4.0f;

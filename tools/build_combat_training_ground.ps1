@@ -42,13 +42,13 @@ $objects = [System.Collections.Generic.List[object]]::new()
 $floor = Clone-Object $byId[0]
 $floor.object_name = "Combat Arena Floor"
 Set-Position $floor 0 2 0
-$floor.scale = [pscustomobject]@{ x = 5.5; y = 1.0; z = 5.5 }
+$floor.scale = [pscustomobject]@{ x = 2.5; y = 1.0; z = 3.15 }
 Add-Property $floor "has_navmesh_surface" $true
 Add-Property $floor "navmesh_surface_enabled" $true
 $objects.Add($floor)
 
 $player = Clone-Object $sourcePlayer
-Set-Position $player 0 3 -10
+Set-Position $player -4 3 -11.5
 $player.rotation.y = 3.14159265
 $playerWeaponId = [int]$sourcePlayerWeapon.entity_id
 $player.inventory_slots = @($playerWeaponId, 4294967295, 4294967295)
@@ -194,9 +194,15 @@ function Add-Cover([int]$id, [float]$x, [float]$z, [float]$peekX,
     })
 }
 
-# Арена больше не содержит низких тестовых тумб. Все препятствия выше стоящего
-# Kevin и гарантированно разрывают прямую видимость. Симметрия оставляет обоим
-# стилям одинаковое число маршрутов, но боковые стены создают разные углы боя.
+# Внешние стены ограничивают игровую площадь. Прежние внутренние стены
+# формируют короткие коридоры и несколько небольших боевых секций.
+Add-Barrier 43 "West Perimeter Wall"  -15.1   0.0  0.50 1.90 13.7
+Add-Barrier 44 "East Perimeter Wall"   15.1   0.0  0.50 1.90 13.7
+Add-Barrier 45 "North Perimeter Wall"   0.0  13.7 15.1  1.90 0.50
+Add-Barrier 46 "South Perimeter Wall"   0.0 -13.7 15.1  1.90 0.50
+
+# Все внутренние препятствия выше стоящего Kevin и разрывают прямую
+# видимость. Симметрия оставляет сторонам одинаковые варианты маршрутов.
 Add-Barrier 30 "Central High Wall"          0.0   0.0  3.6 1.90 0.70
 Add-Barrier 31 "North-West High Wall"      -7.0   6.0  2.3 1.85 0.65
 Add-Barrier 32 "North-East High Wall"       7.0   6.0  2.3 1.85 0.65

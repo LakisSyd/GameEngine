@@ -27,6 +27,14 @@ public:
         tactical.coverPosition = coverPosition;
         tactical.peekPosition = peekPosition;
         tactical.moveTarget = coverPosition;
+        tactical.localCoverChangeRequested = false;
+        tactical.coverFireUnavailable = false;
+        tactical.ineffectivePeekCount = 0;
+        tactical.pendingPeekDelay = 0.0f;
+        tactical.firstPeekPending = true;
+        tactical.travellingToAssignedCover = !assignedByCombatLab;
+        tactical.coverRouteCheckTimer = 0.0f;
+        tactical.coverTravelHits = 0;
         tactical.coverUsesCrouch = usesCrouch;
 
         tactical.movingToPeek = false;
@@ -37,11 +45,13 @@ public:
         tactical.crouched = false;
         tactical.noSuitableCover = false;
         tactical.coverChangeRequested = false;
+        tactical.firedFromCurrentPeek = false;
 
         tactical.moveElapsed = 0.0f;
         tactical.noProgressTime = 0.0f;
         tactical.lastProgressPosition = currentPosition;
         tactical.coverValidationFailureTime = 0.0f;
+        tactical.coverValidationCooldown = 0.0f;
         tactical.phaseTimer = 0.0f;
         tactical.coverHoldTimer = (std::max)(
             0.0f,
@@ -60,6 +70,14 @@ public:
 
     static void Clear(NpcTacticalComponent& tactical)
     {
+        tactical.localCoverChangeRequested = false;
+        tactical.coverFireUnavailable = false;
+        tactical.ineffectivePeekCount = 0;
+        tactical.pendingPeekDelay = 0.0f;
+        tactical.firstPeekPending = false;
+        tactical.travellingToAssignedCover = false;
+        tactical.coverRouteCheckTimer = 0.0f;
+        tactical.coverTravelHits = 0;
         tactical.reservedCover = INVALID_ENTITY;
         tactical.dynamicCoverActive = false;
         tactical.debugForcedCover = false;
@@ -72,9 +90,11 @@ public:
         tactical.crouched = false;
         tactical.noSuitableCover = false;
         tactical.coverChangeRequested = false;
+        tactical.firedFromCurrentPeek = false;
         tactical.failedPeekCount = 0;
         tactical.completedPeekCount = 0;
         tactical.coverValidationFailureTime = 0.0f;
+        tactical.coverValidationCooldown = 0.0f;
         tactical.phaseTimer = 0.0f;
         tactical.coverHoldTimer = 0.0f;
         tactical.moveElapsed = 0.0f;

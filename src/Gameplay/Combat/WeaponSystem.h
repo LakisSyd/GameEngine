@@ -10,6 +10,7 @@
 #include <MeshCuttingTest.h>
 #include <JobSystem.h>
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <random>
 #include "Gameplay/Effects/ParticleSystem.h"
@@ -17,6 +18,10 @@
 class WeaponSystem
 {
 public:
+    // The batch runner seeds the same spread generator used by live combat.
+    // Ordinary play retains the random-device seed and its regular samples.
+    static void SetTestSeed(std::uint32_t seed) { ShotRandom().seed(seed); }
+
     // Стрелок и оружие — разные сущности. Эта функция получает оружие владельца.
     static Entity GetEquippedWeaponEntity(ECSRegistry& registry, Entity owner)
     {
@@ -72,6 +77,8 @@ public:
 
     // true = выстрел состоялся, включая промах. false = оружие не было готово
     // или луч/стрелок некорректны. Здесь нет ввода, камеры и выбора цели.
+    // Общий вход в оружейную операцию. Вызывающий код формирует луч,
+    // а оружейный слой решает, можно ли потратить патрон и создать выстрел.
     static bool TryFire(
         ECSRegistry& registry, Entity shooterEntity,
         const XMFLOAT3& origin, const XMFLOAT3& direction,
@@ -100,7 +107,7 @@ public:
         const auto* movement = registry.GetComponent<CharacterMovement>(shooterEntity);
         const float motionScale = WeaponFiringRules::MotionMultiplier(*weapon, movement && movement->isMoving);
         // Одна выборка на состоявшийся выстрел. Дебаг, урон и пробои используют этот же луч.
-        static std::mt19937 random{ std::random_device{}() };
+        auto& random = ShotRandom();
         std::uniform_real_distribution<float> sample(0.0f, 1.0f);
         const float radial = sample(random);
         const float angular = sample(random);
@@ -136,6 +143,7 @@ public:
         damageEvent.damageAmount = weapon->damage;
         damageEvent.damageType = DamageEvent::DamageType::Physical;
         damageEvent.hit_position = rayHit.position;
+        damageEvent.hasHitPosition = true;
         damageEvent.hit_normal = rayHit.normal;
         damageEvent.breachRadius = weapon->breachRadius;
         if (const auto* panel = registry.GetComponent<HullPanelComponent>(rayHit.entity))
@@ -179,5 +187,12 @@ public:
             : CameraClass::Ray{ camera->GetPosition(), camera->GetForward() };
         TryFire(registry, player, ray.origin, ray.direction, world, damageSystem,
             debugRenderer, debugSettings, device, jobs);
+    }
+
+private:
+    static std::mt19937& ShotRandom()
+    {
+        static std::mt19937 random{ std::random_device{}() };
+        return random;
     }
 };

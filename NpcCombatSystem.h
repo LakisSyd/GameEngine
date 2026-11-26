@@ -1,7 +1,8 @@
 #pragma once
 
 #include <cmath>
-#include <limits>
+#include <algorithm>
+#include <vector>
 #include <ECSRegistry.h>
 
 #include "NPCComponents.h"
@@ -11,9 +12,11 @@
 #include "Gameplay/Combat/WeaponComponent.h"
 #include "Gameplay/Combat/WeaponSystem.h"
 #include "Gameplay/AI/NpcCombatDecisionRules.h"
+#include "Gameplay/AI/NpcEngagementPosition.h"
 #include "Gameplay/AI/NpcCombatMath.h"
 #include "Gameplay/AI/NpcCombatModules.h"
 #include "Gameplay/AI/NpcNavMeshSystem.h"
+#include "Gameplay/AI/NpcBattleTelemetry.h"
 #include "Animation/AnimationComponent.h"
 #include "Render/Model/assimpmodelclass.h"
 
@@ -23,12 +26,12 @@
 //
 // Эта система НЕ выпускает пулю и НЕ двигает capsule. За кадр она:
 //
-//   1. для каждого NPCCombatComponent ищет ближайшего живого врага по фракции;
-//   2. проверяет seeRange, fieldOfViewDegrees и физическую видимость лучами;
-//   3. запоминает только реально увиденную позицию/скорость цели;
+//   1. сохраняет видимую цель либо выбирает ближайшего из видимых врагов;
+//   2. проверяет дальность, сектор зрения и видимость частей текущей позы;
+//   3. запоминает подтверждённую позицию, скорость и видимую перезарядку;
 //   4. обновляет targetEntity, targetVisible и visibleAimPoint;
 //   5. переводит brain в Chasing/Attacking/Searching;
-//   6. накапливает rangedAimTime, когда стрелок устойчиво видит цель.
+//   6. сбрасывает накопленное прицеливание, когда его условия перестают выполняться.
 //
 // Затем StateSystem исполняет движение, а NpcRangedCombatSystem отдельно
 // проверяет оружие, дуло и безопасную линию огня перед реальным выстрелом.
@@ -49,13 +52,47 @@ public:
         PhysicsDebugRenderer* debugRenderer,
         const PhysicsDebugSettings& debugSettings)
     {
-        
+        const NpcBattleTelemetry::Scope telemetry(NpcBattleTelemetry::TimedSection::Perception);
+        struct Actor
+        {
+            Entity entity;
+            FactionId faction;
+            const TransformComponent* transform;
+        };
+        struct Candidate
+        {
+            const Actor* actor;
+            float distanceSquared;
+        };
+        std::vector<Actor> roster;
+        std::vector<Candidate> candidates;
+        bool rosterReady = false;
 
-     
-		
-
-
-        
+        // Life, faction and transforms stay stable during the perception pass.
+        // Share one roster across all observers. Its use is limited to proposing
+        // candidates for personal FOV/ray checks, never to updating hidden memory.
+        const auto prepareRoster = [&]
+        {
+            if (rosterReady)
+                return;
+            rosterReady = true;
+            registry.ForEach<FactionComponent, TransformComponent>(
+                [&](Entity entity, const FactionComponent& faction, const TransformComponent& transform)
+                {
+                    if (!registry.HasComponent<ActiveComponent>(entity) ||
+                        (!registry.HasComponent<NPCComponent>(entity) &&
+                            !registry.HasComponent<PlayerComponent>(entity)))
+                        return;
+                    const auto* vitals = registry.GetComponent<CharacterVitalsComponent>(entity);
+                    if (vitals && vitals->health > 0.0f)
+                        roster.push_back({entity, faction.faction, &transform});
+                });
+            std::sort(roster.begin(), roster.end(), [](const Actor& a, const Actor& b)
+            {
+                return a.entity < b.entity;
+            });
+            candidates.reserve(roster.size());
+        };
 
         registry.ForEach<NPCCombatComponent>(
             [&](Entity npcEntity, NPCCombatComponent& combat)
@@ -65,18 +102,25 @@ public:
                     registry.GetComponent<NpcCombatModulesComponent>(npcEntity);
                 auto* brain =
                     registry.GetComponent<NpcBrainComponent>(npcEntity);
+                auto* tactical =
+                    registry.GetComponent<NpcTacticalComponent>(npcEntity);
+
+                // Фиксация позиции обязана стареть даже при выключенном зрении
+                // или раннем выходе из восприятия. Жизненным циклом полей
+                // занимается отдельный модуль, а не эта система восприятия.
+                NpcEngagementPosition::Tick(tactical, deltaTime);
+                combat.TickTargetObservation(deltaTime);
+
                 if (!NpcCombatModuleOperational(
                     modules,
                     NpcCombatModule::Perception))
                 {
                     combat.targetVisible = false;
                     combat.rangedAimTime = 0.0f;
+                    combat.observedReloadTime = 0.0f;
                     combat.rangedStatus = "Perception module disabled";
-                    if (auto* tactical = registry.GetComponent<
-                        NpcTacticalComponent>(npcEntity))
-                    {
+                    if (tactical)
                         tactical->movingAimTime = 0.0f;
-                    }
                     if (brain)
                     {
                         UpdateLostTargetMemory(
@@ -89,115 +133,17 @@ public:
                     return;
                 }
 
-                // npcEntity - это наблюдатель: NPC, который прямо сейчас ищет
-                // цель. Переменные выбора находятся внутри этой лямбды, поэтому
-                // каждый NPC получает собственную цель, а не общую на весь кадр.
-                Entity bestTargetEntity = INVALID_ENTITY;
-                float bestTargetDistanceSquared =
-                    (std::numeric_limits<float>::max)();
-
-                auto* npcData =
-                    registry.GetComponent<NPCComponent>(npcEntity);
-
-                auto* npcTransform =
-                    registry.GetComponent<TransformComponent>(npcEntity);
-
-                if (!npcData || !brain || !npcTransform)
-                    return;
-
-                if (brain->command.IsActive())
+                const auto* npcData = registry.GetComponent<NPCComponent>(npcEntity);
+                const auto* npcTransform = registry.GetComponent<TransformComponent>(npcEntity);
+                const auto* observerFaction = registry.GetComponent<FactionComponent>(npcEntity);
+                if (!npcData || !brain || !npcTransform || !observerFaction ||
+                    !registry.HasComponent<ActiveComponent>(npcEntity))
                 {
-                    combat.rangedAimTime = 0.0f;
-                    return;
-                }
-
-				// Фракция наблюдателя определяет отношения с каждым кандидатом.
-				// Старый isHostile здесь больше не нужен: NPCCombatComponent разрешает
-				// участие в бою, а AreEnemies решает, кого можно атаковать.
-				const auto* observerFaction =
-					registry.GetComponent<FactionComponent>(npcEntity);
-
-				if (!observerFaction)
-				{
-					combat.targetVisible = false;
-					combat.rangedAimTime = 0.0f;
-					return;
-				}
-
-
-
-                registry.ForEach<FactionComponent, TransformComponent>(
-                    [&](Entity candidateEntity, FactionComponent& candidateFaction, TransformComponent& candidateTransform)
-                    {
-                        // candidateEntity - только возможная цель. Она станет
-                        // bestTargetEntity лишь после всех проверок ниже.
-
-                        // Наблюдатель не может выбрать целью самого себя.
-                        if (candidateEntity == npcEntity)
-                            return;
-
-                        // Неактивная Entity выключена из игрового мира.
-                        if (!registry.HasComponent<ActiveComponent>(candidateEntity))
-                            return;
-
-                        const auto* candidateNpc =
-                            registry.GetComponent<NPCComponent>(candidateEntity);
-
-                        const auto* candidatePlayer =
-                            registry.GetComponent<PlayerComponent>(candidateEntity);
-
-                        if (!candidateNpc && !candidatePlayer)
-                            return;
-
-                        const auto* candidateVitals =
-                            registry.GetComponent<CharacterVitalsComponent>(candidateEntity);
-                        const bool candidateAlive = candidateVitals &&
-                            candidateVitals->health > 0.0f;
-
-                        if (!candidateAlive)
-                            return;
-
-
-
-
-
-                        // Одинаковая и нейтральная фракции не являются врагами.
-                        if (!AreEnemies(observerFaction->faction,
-                            candidateFaction.faction))
-                        {
-                            return;
-                        }
-
-                        // Для первичного теста выбираем ближайшего живого врага.
-                        // Сравниваем квадрат расстояния: sqrt для сортировки не нужен.
-                        const float candidateDistanceSquared =
-                            NpcCombatMath::DistanceSquared(
-                                npcTransform->position,
-                                candidateTransform.position);
-
-                        if (candidateDistanceSquared < bestTargetDistanceSquared)
-                        {
-                            bestTargetDistanceSquared = candidateDistanceSquared;
-                            bestTargetEntity = candidateEntity;
-                        }
-                    });
-
-                // Ни один живой активный враг не найден. Старая Entity больше
-                // не должна оставаться доступной системе стрельбы.
-                if (bestTargetEntity == INVALID_ENTITY)
-                {
-                    combat.targetEntity = INVALID_ENTITY;
                     combat.targetVisible = false;
                     combat.rangedAimTime = 0.0f;
                     return;
                 }
-
-                // candidateTransform был ссылкой только внутри внутренней
-                // лямбды. Здесь заново получаем Transform окончательной цели.
-                const auto* targetTransform =
-                    registry.GetComponent<TransformComponent>(bestTargetEntity);
-
-                if (!targetTransform)
+                if (brain->command.IsActive())
                 {
                     combat.targetVisible = false;
                     combat.rangedAimTime = 0.0f;
@@ -206,203 +152,177 @@ public:
 
                 combat.stanceTimeRemaining = (std::max)(0.0f,
                     combat.stanceTimeRemaining - (std::max)(0.0f, deltaTime));
+                XMFLOAT3 eye = OffsetHeight(npcTransform->position, 1.6f);
+                TryGetSightBone(registry, npcEntity, *npcTransform, "mixamorig:Head", 0.08f, eye);
 
-                // Расстояние центр-центр понадобится для выбора между погоней
-                // и атакой. Луч зрения ниже начинается отдельно от глаз NPC.
-                const float dx =
-                    targetTransform->position.x - npcTransform->position.x;
-
-                const float dy =
-                    targetTransform->position.y - npcTransform->position.y;
-
-                const float dz =
-                    targetTransform->position.z - npcTransform->position.z;
-
-              
-                XMFLOAT3 npcPosition = npcTransform->position;
-                XMFLOAT3 npcEyePosition = { npcPosition.x, npcPosition.y + 1.6f, npcPosition.z };
-                // Начало луча берём из реальной позы: фиксированная высота
-                // могла оставлять «глаза» внутри баррикады при видимой голове.
-                const auto* sightMesh = registry.GetComponent<MeshRendererComponent>(npcEntity);
-                const auto* sightAnimation = registry.GetComponent<AnimationComponent>(npcEntity);
-                DirectX::XMMATRIX headTransform;
-                if (sightMesh && sightMesh->model && sightAnimation &&
-                    sightMesh->model->TryGetBoneModelTransform(*sightAnimation, "mixamorig:Head", headTransform))
+                prepareRoster();
+                const auto remembered = std::lower_bound(roster.begin(), roster.end(), combat.targetEntity,
+                    [](const Actor& actor, Entity target) { return actor.entity < target; });
+                const bool rememberedTargetAlive = remembered != roster.end() &&
+                    remembered->entity == combat.targetEntity && remembered->entity != npcEntity &&
+                    AreEnemies(observerFaction->faction, remembered->faction);
+                if (!rememberedTargetAlive && combat.targetEntity != INVALID_ENTITY)
                 {
-                    DirectX::XMStoreFloat3(&npcEyePosition, DirectX::XMVector3TransformCoord(
-                        DirectX::XMVectorSet(0.0f, 0.08f, 0.0f, 1.0f),
-                        headTransform * npcTransform->GetWorldMatrix()));
+                    combat.ForgetTarget();
+                    NpcEngagementPosition::Release(tactical);
                 }
 
-                // Реальная позиция цели используется только для геометрической
-                // проверки. Она попадёт в память NPC лишь после успешного луча.
-                XMFLOAT3 targetPosition = targetTransform->position;
-                XMFLOAT3 ChestPosition = {
-                    targetPosition.x, targetPosition.y + 1.0f, targetPosition.z };
-
-                XMFLOAT3 ToEntity = { ChestPosition.x - npcEyePosition.x,
-                    ChestPosition.y - npcEyePosition.y, ChestPosition.z - npcEyePosition.z };
-
-                float distanceSquared =
-                    ToEntity.x * ToEntity.x +
-                    ToEntity.y * ToEntity.y +
-                    ToEntity.z * ToEntity.z;
-
-
-                float distance = std::sqrt(distanceSquared);
-
-                if (distance <= 0.001f)
-                    return;
-
-                XMFLOAT3 direction = {
-                    ToEntity.x / distance,
-                    ToEntity.y / distance,
-                    ToEntity.z / distance
+                const auto inRange = [&](float distanceSquared) {
+                    // Broad phase leaves room for the body pose offset.
+                    // CanSeePoint applies the exact range to each point.
+                    return NpcCombatMath::IsWithinDistanceSquared(
+                        distanceSquared, combat.seeRange + 2.5f);
                 };
 
-
-            
-
-                const bool entityInRange =
-                    NpcCombatMath::IsWithinDistanceSquared(
-                        distanceSquared,
-                        combat.seeRange);
-
-                const float horizontalDistanceSquared =
-                    ToEntity.x * ToEntity.x +
-                    ToEntity.z * ToEntity.z;
-
-                const bool closeProximityAwareness =
-                    NpcCombatDecisionRules::HasCloseProximityAwareness(
-                        horizontalDistanceSquared,
-                        combat.closeAwarenessRange);
-
-                const bool EntityInViewCone =
-                    closeProximityAwareness ||
-                    NpcCombatMath::IsInsideViewCone(
-                        npcTransform->rotation.y,
-                        ToEntity.x,
-                        ToEntity.z,
-                        combat.fieldOfViewDegrees);
-
-                bool entityVisible = false;
-
-                if (entityInRange && EntityInViewCone)
+                const auto canSee = [&](const XMFLOAT3& point, Entity target, bool debug)
                 {
-                    // Грудь может быть закрыта: проверяем также голову и нижнюю
-                    // часть корпуса. Стрелять будем в первую действительно видимую точку.
-                    // У игрока высота головы может зависеть от камеры. У NPC нет
-                    // PlayCameraComponent, поэтому используется 1.6 метра.
-                    const auto* targetCamera =
-                        registry.GetComponent<PlayCameraComponent>(bestTargetEntity);
-                    const float headHeight = targetCamera ? targetCamera->firstPersonEyeOffset.y : 1.6f;
-                    for (float height : { 1.0f, headHeight, 0.55f })
-                    {
-                    ChestPosition = { targetPosition.x, targetPosition.y + height, targetPosition.z };
-                    ToEntity = { ChestPosition.x - npcEyePosition.x,
-                        ChestPosition.y - npcEyePosition.y, ChestPosition.z - npcEyePosition.z };
-                    distance = std::sqrt(ToEntity.x*ToEntity.x + ToEntity.y*ToEntity.y + ToEntity.z*ToEntity.z);
-                    if (!dynamicsWorld || distance <= 0.001f || distance > combat.seeRange) continue;
-                    direction = { ToEntity.x/distance, ToEntity.y/distance, ToEntity.z/distance };
-                    PhysicsRaycastHit visionHit{};
+                    return CanSeePoint(eye, point, npcTransform->rotation.y, combat,
+                        npcEntity, target, dynamicsWorld, debug ? debugRenderer : nullptr,
+                        debugSettings);
+                };
+                Entity bestTargetEntity = INVALID_ENTITY;
+                const TransformComponent* targetTransform = nullptr;
+                const auto observe = [&](const Actor& actor)
+                {
+                    const auto* transform = actor.transform;
+                    XMFLOAT3 chest = OffsetHeight(transform->position, 1.0f);
+                    XMFLOAT3 hips = OffsetHeight(transform->position, 0.55f);
+                    const auto* camera = registry.GetComponent<PlayCameraComponent>(actor.entity);
+                    XMFLOAT3 head = OffsetHeight(transform->position,
+                        camera ? camera->firstPersonEyeOffset.y : 1.6f);
+                    TryGetSightBone(registry, actor.entity, *transform, "mixamorig:Spine2", 0.08f, chest);
+                    TryGetSightBone(registry, actor.entity, *transform, "mixamorig:Head", 0.08f, head);
+                    TryGetSightBone(registry, actor.entity, *transform, "mixamorig:Hips", 0.0f, hips);
 
-                    PhysicsRaycast::CastRay(
-                        npcEyePosition,
-                        direction,
-                        dynamicsWorld,
-                        distance + 0.05f,
-                        npcEntity,
-                        nullptr,
-                        visionHit
-                    );
-
-                    entityVisible =
-                        visionHit.collisionObject == nullptr ||
-                        visionHit.entity == bestTargetEntity;
-
-                    if (debugRenderer && debugSettings.showNpcSightRays)
+                    // У выглядывающего NPC голова смещается за край стены,
+                    // хотя центр капсулы остаётся прежним. Лучи идут в текущую
+                    // позу модели, с прежними высотами для сущностей без рига.
+                    for (const XMFLOAT3& point : {chest, head, hips})
                     {
-                        const XMFLOAT3 rayEnd = visionHit.collisionObject
-                            ? visionHit.position
-                            : ChestPosition;
-                        debugRenderer->AddNpcSightRay(
-                            npcEyePosition,
-                            rayEnd,
-                            entityVisible,
-                            debugSettings.npcSightRayLifetime);
+                        if (!canSee(point, actor.entity, true))
+                            continue;
+                        combat.visibleAimPoint = point;
+                        bestTargetEntity = actor.entity;
+                        targetTransform = transform;
+                        return true;
                     }
-                    if (entityVisible)
-                    {
-                        combat.visibleAimPoint = ChestPosition;
-                        break;
-                    }
-                    }
+                    return false;
+                };
+
+                // The locked target already has priority over the broad phase
+                // sort. A confirmed contact therefore costs one lookup and no
+                // scan of other actors. On loss, preserve the baseline order
+                // of candidates by squared distance and Entity tie-break.
+                if (rememberedTargetAlive)
+                {
+                    NpcBattleTelemetry::PerceptionCandidate();
+                    if (inRange(NpcCombatMath::DistanceSquared(npcTransform->position,
+                        remembered->transform->position)))
+                        observe(*remembered);
                 }
+                if (!targetTransform)
+                {
+                    candidates.clear();
+                    for (const Actor& actor : roster)
+                    {
+                        if (actor.entity == npcEntity || actor.entity == combat.targetEntity)
+                            continue;
+                        NpcBattleTelemetry::PerceptionCandidate();
+                        if (!AreEnemies(observerFaction->faction, actor.faction))
+                            continue;
+                        const float distanceSquared = NpcCombatMath::DistanceSquared(
+                            npcTransform->position, actor.transform->position);
+                        if (inRange(distanceSquared))
+                            candidates.push_back({&actor, distanceSquared});
+                    }
+                    if (candidates.size() > 1)
+                    {
+                        NpcBattleTelemetry::PerceptionSort();
+                        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
+                        {
+                            if (a.distanceSquared == b.distanceSquared)
+                                return a.actor->entity < b.actor->entity;
+                            return a.distanceSquared < b.distanceSquared;
+                        });
+                    }
+                    for (const Candidate& candidate : candidates)
+                        if (observe(*candidate.actor))
+                            break;
+                }
+
+                // Начиная с этого блока, цель подтверждена только при заполнении
+                // указателя через observe. Таймеры следующего шага опираются на этот факт.
+                const bool entityVisible = targetTransform != nullptr;
 
                 // Предыдущую видимость можно переиспользовать только для той же
                 // цели. Иначе скорость новой цели вычислилась бы из позиции старой.
-                const bool previouslyVisible =
-                    combat.targetEntity == bestTargetEntity &&
-                    combat.targetVisible;
+                const bool targetChanged = combat.targetEntity != bestTargetEntity;
+                const bool previouslyVisible = !targetChanged && combat.targetVisible;
+                const bool wasRechecking = combat.IsRecheckingContact();
                 combat.targetVisible = entityVisible;
-                if (auto* tactical = registry.GetComponent<NpcTacticalComponent>(npcEntity))
+                if (entityVisible && targetChanged)
                 {
-                    // Прицеливание на ходу относится ко всем боевым маршрутам,
-                    // а не только к старому squad-флангу. Таймер растёт лишь
-                    // при личной видимости цели; за стеной он сразу сбрасывается.
-                    const bool movingCombatState =
-                        brain->state == NpcState::Chasing ||
-                        brain->state == NpcState::TakingCover;
+                    combat.SelectVisibleTarget(bestTargetEntity);
+                    // The shot budget and pause belong to the weapon burst.
+                    // A new target must not refill a partially spent burst.
+                    if (tactical)
+                        tactical->movingAimTime = 0.0f;
+                }
+                if (tactical)
+                {
+                    // Здесь виден режим движения предыдущего кадра. В момент
+                    // выстрела тот же фильтр проверит уже применённое движение.
+                    const auto* movement = registry.GetComponent<CharacterMovement>(npcEntity);
                     const bool movingFireEnabled =
                         NpcCombatModuleOperational(
                             modules,
                             NpcCombatModule::MovingFire);
-                    tactical->movingAimTime = movingFireEnabled &&
-                        entityVisible && movingCombatState
+                    tactical->movingAimTime = movingFireEnabled && movement &&
+                        NpcCombatDecisionRules::CanUseMovingFire(
+                            brain->state, entityVisible, *movement)
                         ? tactical->movingAimTime + (std::max)(0.0f, deltaTime)
                         : 0.0f;
                 }
 
-                if(entityVisible)
+                if (entityVisible)
                 {
-                    combat.targetEntity = bestTargetEntity;
+                    if (tactical)
+                        tactical->suppressionShotsRemaining = 2;
+                    const auto* weapon = registry.GetComponent<WeaponComponent>(
+                        WeaponSystem::GetEquippedWeaponEntity(registry, npcEntity));
                     // Обновляем факт и скорость только здесь, после проверки
                     // зрения. При скрытой цели её текущая позиция в память не идёт.
                     combat.ObserveVisibleTarget(targetTransform->position,
-                        deltaTime, previouslyVisible);
+                        deltaTime, previouslyVisible, weapon != nullptr);
 
-                    // Повторное обнаружение начинает новую поисковую историю.
-                    // Без сброса NPC после первого потерянного контакта навсегда
-                    // сохранял 3/3 проверенных сектора и при следующей потере
-                    // снова переходил к стоянию на месте.
-                    if (!previouslyVisible)
+
+                    // Новая цель или контакт после полноценного поиска начинают
+                    // новый бюджет секторов. Мелькание на краю стены его не сбрасывает.
+                    if (tactical && !previouslyVisible && (targetChanged || !wasRechecking))
                     {
-                        if (auto* searchTactical =
-                            registry.GetComponent<NpcTacticalComponent>(npcEntity))
-                        {
-                            searchTactical->searchSectorsAssigned = 0;
-                            searchTactical->searchRouteFailures = 0;
-                            searchTactical->searchRetryTime = 0.0f;
-                            searchTactical->searchingSector = false;
-                            searchTactical->hasLastSearchDestination = false;
-                        }
+                        tactical->searchSectorsAssigned = 0;
+                        tactical->searchRouteFailures = 0;
+                        tactical->searchRetryTime = 0.0f;
+                        tactical->searchingSector = false;
+                        tactical->hasLastSearchDestination = false;
                     }
 
-                    // Будущая реакция на перезарядку ВРАГА должна начинаться
-                    // именно в этом блоке: здесь цель лично видна. После
-                    // появления reload-анимации здесь можно записать короткий
-                    // observedEnemyReloadTimer. Читать WeaponComponent скрытой
-                    // цели в CoverSystem нельзя — это вернёт NPC «всезнание».
+                    // Состояние перезарядки доступно как игровой сигнал лишь
+                    // пока наблюдатель видит кисть. За стеной короткое окно
+                    // стареет само и не сверяется с таймером чужого оружия.
+                    XMFLOAT3 hand{};
+                    if ((TryGetSightBone(registry, bestTargetEntity, *targetTransform,
+                             "mixamorig:RightHand", 0.0f, hand) && canSee(hand, bestTargetEntity, false)) ||
+                        (TryGetSightBone(registry, bestTargetEntity, *targetTransform,
+                             "mixamorig:LeftHand", 0.0f, hand) && canSee(hand, bestTargetEntity, false)))
+                    {
+                        const auto* targetWeapon = registry.GetComponent<WeaponComponent>(
+                            WeaponSystem::GetEquippedWeaponEntity(registry, bestTargetEntity));
+                        combat.ObserveReload(targetWeapon && targetWeapon->isReloading);
+                    }
 
-
-					
-
-                    // Дистанцию атаки считаем между позициями сущностей — точно так же,
-                    // как StateSystem. Смещение «глаза NPC -> грудь цели» применяется
-                    // только к лучу проверки видимости и не должно менять дальность оружия.
-                    const float targetDistanceSquared = dx * dx + dy * dy + dz * dz;
-                    const auto* weapon = registry.GetComponent<WeaponComponent>(
-                        WeaponSystem::GetEquippedWeaponEntity(registry, npcEntity));
+                    const float targetDistanceSquared =
+                        NpcCombatMath::DistanceSquared(npcTransform->position, targetTransform->position);
                     const bool unarmed = weapon == nullptr;
                     const bool wasAttacking = brain->state == NpcState::Attacking;
                     const float shootingRange = weapon ? (std::max)(0.0f,
@@ -412,8 +332,6 @@ public:
                         : targetDistanceSquared <= shootingRange * shootingRange;
                     if (unarmed && attackStance && !wasAttacking)
                         combat.EnterMeleeStance();
-                    const auto* tactical =
-                        registry.GetComponent<NpcTacticalComponent>(npcEntity);
                     const bool executingCoverOrder = tactical &&
                         (tactical->reservedCover != INVALID_ENTITY ||
                             tactical->dynamicCoverActive) &&
@@ -434,11 +352,29 @@ public:
                                 modules,
                                 NpcCombatModule::Pursuit);
                         if (attackStance && engagementEnabled)
+                        {
+                            // Подходящая дистанция и личная видимость образуют
+                            // огневую позицию. Её координата фиксируется один раз,
+                            // а таймер обновляется каждый видимый кадр. Поэтому
+                            // краткое исчезновение цели не вызывает погоню.
+                            NpcEngagementPosition::Refresh(
+                                tactical,
+                                npcTransform->position);
                             brain->state = NpcState::Attacking;
+                        }
                         else if (pursuitEnabled)
+                        {
+                            // Цель видна, но находится вне рабочей дистанции.
+                            // Старая позиция больше не удерживается: после
+                            // сближения NPC должен запомнить уже новое место.
+                            NpcEngagementPosition::Release(tactical);
                             brain->state = NpcState::Chasing;
+                        }
                         else
+                        {
+                            NpcEngagementPosition::Release(tactical);
                             brain->state = NpcState::Idle;
+                        }
                     }
                 }
                 else if (combat.targetEntity != INVALID_ENTITY)
@@ -455,8 +391,8 @@ public:
                     if (!pursuitEnabled && !searchEnabled)
                     {
                         combat.ForgetTarget();
-                        if (auto* tactical = registry.GetComponent<
-                            NpcTacticalComponent>(npcEntity))
+                        NpcEngagementPosition::Release(tactical);
+                        if (tactical)
                         {
                             tactical->searchingSector = false;
                             tactical->hasFlankTarget = false;
@@ -481,9 +417,6 @@ public:
                         combat,
                         *brain,
                         deltaTime);
-                    
-
-                    
                 }
 
                 // Накопление прицеливания разрешено только стоящему стрелку
@@ -498,13 +431,59 @@ public:
                         NpcCombatModule::StationaryFire))
                     combat.rangedAimTime = 0.0f;
 
-                
-
-                
             });
     }
 
 private:
+    static XMFLOAT3 OffsetHeight(XMFLOAT3 point, float height)
+    {
+        point.y += height;
+        return point;
+    }
+
+    static bool TryGetSightBone(ECSRegistry& registry, Entity entity,
+        const TransformComponent& transform, const char* bone, float height, XMFLOAT3& point)
+    {
+        const auto* mesh = registry.GetComponent<MeshRendererComponent>(entity);
+        const auto* animation = registry.GetComponent<AnimationComponent>(entity);
+        DirectX::XMMATRIX boneTransform;
+        if (!mesh || !mesh->model || !animation ||
+            !mesh->model->TryGetBoneModelTransform(*animation, bone, boneTransform))
+            return false;
+
+        DirectX::XMStoreFloat3(&point, DirectX::XMVector3TransformCoord(
+            DirectX::XMVectorSet(0.0f, height, 0.0f, 1.0f),
+            boneTransform * transform.GetWorldMatrix()));
+        return true;
+    }
+
+    static bool CanSeePoint(const XMFLOAT3& eye, const XMFLOAT3& point,
+        float yaw, const NPCCombatComponent& combat, Entity observer, Entity target,
+        btDynamicsWorld* world, PhysicsDebugRenderer* debugRenderer,
+        const PhysicsDebugSettings& debugSettings)
+    {
+        const XMFLOAT3 offset{point.x - eye.x, point.y - eye.y, point.z - eye.z};
+        const float horizontalSquared = offset.x * offset.x + offset.z * offset.z;
+        const float squared = horizontalSquared + offset.y * offset.y;
+        if (!world || squared <= 0.000001f ||
+            !NpcCombatMath::IsWithinDistanceSquared(squared, combat.seeRange) ||
+            (!NpcCombatDecisionRules::HasCloseProximityAwareness(
+                horizontalSquared, combat.closeAwarenessRange) &&
+                !NpcCombatMath::IsInsideViewCone(yaw, offset.x, offset.z, combat.fieldOfViewDegrees)))
+            return false;
+
+        const float distance = std::sqrt(squared);
+        const XMFLOAT3 direction{offset.x / distance, offset.y / distance, offset.z / distance};
+        PhysicsRaycastHit hit{};
+        PhysicsRaycast::CastRay(eye, direction, world, distance, observer, nullptr, hit);
+        const bool visible = !hit.collisionObject || hit.entity == target;
+        NpcBattleTelemetry::PerceptionRay(visible);
+        if (debugRenderer && debugSettings.showNpcSightRays)
+            debugRenderer->AddNpcSightRay(eye, hit.collisionObject ? hit.position : point,
+                visible, debugSettings.npcSightRayLifetime);
+        return visible;
+    }
+
     static void UpdateLostTargetMemory(
         ECSRegistry& registry,
         Entity npcEntity,
@@ -515,7 +494,7 @@ private:
         // Забывание принадлежит памяти/поиску, а не зрению. Поэтому этот код
         // выполняется и при выключенном Perception: отключённый сенсор не должен
         // превращать последнюю позицию в вечное знание.
-        if (brain.state != NpcState::Searching ||
+        if (combat.IsRecheckingContact() || brain.state != NpcState::Searching ||
             !combat.searchPlanReady ||
             combat.investigatingPrediction)
         {

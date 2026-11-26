@@ -30,7 +30,8 @@ enum class NpcCombatModulePreset
     MinimalDuel,
     CoverAndPeek,
     FullIndividual,
-    Legacy
+    Legacy,
+    Squad
 };
 
 constexpr std::uint32_t NpcCombatModuleBit(NpcCombatModule module)
@@ -57,6 +58,9 @@ struct NpcCombatModulesComponent
     bool movingFire = false;
     bool incomingFireReaction = false;
     bool squadTactics = false;
+    // Независимые опыты профиля Squad. Общая координация остаётся их главным выключателем.
+    bool pairWander = false;
+    bool squadRadio = false;
 
     // Эти два поля принадлежат runtime. Они нужны, чтобы очистить старое
     // состояние ровно в момент выключения модуля, но не мешать принудительной
@@ -156,6 +160,8 @@ struct NpcCombatModulesComponent
         movingFire = false;
         incomingFireReaction = false;
         squadTactics = false;
+        pairWander = false; // Opt in per pair: shared roaming can delay the first encounter on open-ended maps.
+        squadRadio = preset == NpcCombatModulePreset::Squad;
 
         if (preset == NpcCombatModulePreset::ManualSandbox)
             return;
@@ -169,6 +175,7 @@ struct NpcCombatModulesComponent
             return;
 
         coverSelection = true;
+        dynamicCover = true;
         peekCycle = true;
         incomingFireReaction = true;
 
@@ -181,9 +188,10 @@ struct NpcCombatModulesComponent
         dynamicCover = true;
         movingFire = true;
 
-        // Групповой координатор пока намеренно не входит в FullIndividual.
-        // Legacy отражает прежний набор доступных возможностей, включая squad.
-        squadTactics = preset == NpcCombatModulePreset::Legacy;
+        // У индивидуального и отрядного профилей одинаковые личные способности.
+        // Это позволяет сравнивать их на одной сцене с тем же seed.
+        squadTactics = preset == NpcCombatModulePreset::Squad ||
+            preset == NpcCombatModulePreset::Legacy;
     }
 };
 
@@ -204,6 +212,7 @@ inline const char* NpcCombatModulePresetName(NpcCombatModulePreset preset)
     case NpcCombatModulePreset::CoverAndPeek: return "Cover + peek";
     case NpcCombatModulePreset::FullIndividual: return "Full individual";
     case NpcCombatModulePreset::Legacy: return "Legacy";
+    case NpcCombatModulePreset::Squad: return "Squad";
     default: return "Unknown";
     }
 }

@@ -30,6 +30,7 @@ enum class AnimationState
     Search2 = 19,
     Search3 = 20,
     RiflePeekLeft = 21,
+    RiflePeekRight = 22,
 };
 
 struct AnimationBinding
@@ -178,6 +179,8 @@ struct AnimationComponent
 
     int animationIndex = 0;
     float currentTime = 0.0f;
+    // Zero loops the base clip. Peek uses +1 to play and hold, -1 to return.
+    int peekPlaybackDirection = 0;
     bool isPlaying = true;
     // Animation stance only. Capsule resizing belongs to the movement system.
     bool crouchPose = false;
@@ -260,6 +263,7 @@ struct AnimationComponent
         { AnimationState::CrouchRifleIdle, "Kevin_Crouch_Rifle_Idle" },
         { AnimationState::CrouchRifleWalk, "Kevin_Crouch_Rifle_Walk" },
         { AnimationState::RiflePeekLeft, "Kevin_Rifle_Peek_Left" },
+        { AnimationState::RiflePeekRight, "Kevin_Rifle_Peek_Right" },
         // Пустой слот пропускается. Пока клипы не назначены, NPC просто стоит.
         { AnimationState::Search1, "" },
         { AnimationState::Search2, "" },

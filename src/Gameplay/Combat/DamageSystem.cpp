@@ -14,6 +14,44 @@
 
 namespace
 {
+    // The weapon event already contains its final hit after spread and physics.
+    // Classification runs only at application time on the simulation thread.
+    // Default/area damage without a spatial position uses the torso pool.
+    void ApplyCharacterBodyDamage(ECSRegistry& registry, const DamageEvent& event)
+    {
+        auto* vitals = registry.GetComponent<CharacterVitalsComponent>(event.target);
+        if (!vitals || vitals->health <= 0.0f ||
+            (!registry.HasComponent<NPCComponent>(event.target) &&
+                !registry.HasComponent<PlayerComponent>(event.target)))
+            return;
+
+        CharacterBodyPart part = event.bodyPart;
+        if (!CharacterBodyDamage::IsLocalized(part))
+        {
+            const auto* transform = registry.GetComponent<TransformComponent>(event.target);
+            if (!event.hasHitPosition || !transform)
+            {
+                vitals->body.ApplyDamage(CharacterBodyPart::Torso, event.damageAmount, vitals->maxHealth);
+                return;
+            }
+            const DirectX::XMFLOAT3 offset{
+                event.hit_position.x - transform->position.x,
+                event.hit_position.y - transform->position.y,
+                event.hit_position.z - transform->position.z};
+            const auto rotation = DirectX::XMMatrixRotationX(transform->rotation.x) *
+                DirectX::XMMatrixRotationY(transform->rotation.y) *
+                DirectX::XMMatrixRotationZ(transform->rotation.z);
+            DirectX::XMFLOAT3 local{};
+            DirectX::XMStoreFloat3(&local, DirectX::XMVector3TransformNormal(
+                DirectX::XMLoadFloat3(&offset), DirectX::XMMatrixTranspose(rotation)));
+            const auto* movement = registry.GetComponent<CharacterMovement>(event.target);
+            const auto& layout = vitals->body.layout;
+            const float height = movement && movement->isCrouching
+                ? layout.crouchedHeight : layout.standingHeight;
+            part = ClassifyHumanoidBodyHit(local, height, layout);
+        }
+        vitals->body.ApplyDamage(part, event.damageAmount, vitals->maxHealth);
+    }
 
 
     Entity FindRoomForEntity(
@@ -101,6 +139,8 @@ namespace
     }
 }
 
+// Очередь сводит источники урона к одному месту применения.
+// Здесь боевые события меняют жизнеспособность и связанные эффекты.
 void DamageSystem::Update(
     ECSRegistry& registry,
     ParticleSystem& particleSystem,
@@ -115,7 +155,8 @@ void DamageSystem::Update(
 
         WorldEvent event;
 
-        if (damageEvent.target == INVALID_ENTITY || damageEvent.damageAmount <= 0.0f)
+        if (damageEvent.target == INVALID_ENTITY || !std::isfinite(damageEvent.damageAmount) ||
+            damageEvent.damageAmount <= 0.0f)
             continue;
         if (!registry.HasComponent<ActiveComponent>(damageEvent.target))
             continue;
@@ -134,6 +175,15 @@ void DamageSystem::Update(
                 // reaction cooldown ещё не разрешает новое резкое решение.
                 tactical->damageReactionWasHit = true;
                 ++tactical->recentDamageHits;
+                if (tactical->travellingToAssignedCover)
+                {
+                    const auto* brain = registry.GetComponent<NpcBrainComponent>(damageEvent.target);
+                    if (brain && brain->state == NpcState::TakingCover && !brain->command.IsActive())
+                    {
+                        ++tactical->coverTravelHits;
+                        tactical->coverRouteCheckTimer = 0.0f;
+                    }
+                }
                 tactical->recentDamageWindow = 4.0f;
                 if (tactical->damageReactionCooldown <= 0.0f)
                     tactical->damageReactionPending = true;
@@ -192,6 +242,8 @@ void DamageSystem::Update(
         // именно последствия урона: здоровье, пробоины и уничтожение Entity.
         if (registry.HasComponent<InvulnerableComponent>(damageEvent.target))
             continue;
+
+        ApplyCharacterBodyDamage(registry, damageEvent);
 
         if (registry.HasComponent<PlayerComponent>(damageEvent.target))
         {
@@ -336,16 +388,27 @@ void DamageSystem::Update(
         if (!damageable)
             continue;
 
-        const bool wasAlive = damageable->IsAlive();
-        damageable->health -= damageEvent.damageAmount;
-        damageable->Normalize();
-        if (registry.HasComponent<NPCComponent>(damageEvent.target))
+        bool wasAlive = damageable->IsAlive();
+        auto* npcVitals = registry.HasComponent<NPCComponent>(damageEvent.target)
+            ? registry.GetComponent<CharacterVitalsComponent>(damageEvent.target) : nullptr;
+        if (npcVitals)
         {
-            if (auto* vitals = registry.GetComponent<CharacterVitalsComponent>(damageEvent.target))
-            {
-                vitals->health = damageable->health;
-                vitals->Normalize();
-            }
+            // A legacy mesh can retain DamageableComponent after becoming an
+            // NPC. Vitality is the canonical character pool. Copying the old
+            // equipment HP back into it would erase damage or heal the NPC.
+            wasAlive = npcVitals->health > 0.0f;
+            npcVitals->health -= damageEvent.damageAmount;
+            npcVitals->Normalize();
+            damageable->maxHealth = npcVitals->maxHealth;
+            damageable->health = npcVitals->health;
+            damageable->Normalize();
+            if (npcVitals->health <= 0.0f)
+                registry.RemoveComponent<ActiveComponent>(damageEvent.target);
+        }
+        else
+        {
+            damageable->health -= damageEvent.damageAmount;
+            damageable->Normalize();
         }
 
         if (wasAlive && !damageable->IsAlive())

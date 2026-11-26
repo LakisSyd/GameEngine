@@ -54,6 +54,59 @@
 #include "Gameplay/Inventory/WeaponPickupSystem.h"
 namespace
 {
+    // A common schema covers player and NPC bodies. Old scenes have no block
+    // and start with clear pools. Ignore malformed entries individually so a
+    // single bad value cannot discard the remaining character configuration.
+    nlohmann::json WriteBodyDamage(const CharacterVitalsComponent& vitals)
+    {
+        nlohmann::json result = nlohmann::json::object();
+        for (std::size_t i = 0; i < CharacterBodyDamage::PartCount; ++i)
+        {
+            const auto part = static_cast<CharacterBodyPart>(i + 1);
+            result[CharacterBodyPartName(part)] = vitals.body.Damage(part);
+        }
+        return result;
+    }
+
+    nlohmann::json WriteBodyLayout(const CharacterBodyDamage& body)
+    {
+        const auto& l = body.layout;
+        return {{"standing_height", l.standingHeight}, {"crouched_height", l.crouchedHeight},
+            {"head_start", l.headStart}, {"leg_end", l.legEnd},
+            {"arm_end", l.armEnd}, {"arm_width", l.armWidth}};
+    }
+
+    void ReadBodyDamage(const nlohmann::json& record, CharacterVitalsComponent& vitals)
+    {
+        if (const auto layout = record.find("body_layout"); layout != record.end() && layout->is_object())
+        {
+            auto& l = vitals.body.layout;
+            const auto read = [&](const char* name, float& value) {
+                const auto found = layout->find(name);
+                if (found != layout->end() && found->is_number())
+                    value = found->get<float>();
+            };
+            read("standing_height", l.standingHeight);
+            read("crouched_height", l.crouchedHeight);
+            read("head_start", l.headStart);
+            read("leg_end", l.legEnd);
+            read("arm_end", l.armEnd);
+            read("arm_width", l.armWidth);
+            l.Normalize();
+        }
+        const auto body = record.find("body_damage");
+        if (body == record.end() || !body->is_object())
+            return;
+        for (std::size_t i = 0; i < CharacterBodyDamage::PartCount; ++i)
+        {
+            const auto part = static_cast<CharacterBodyPart>(i + 1);
+            const auto value = body->find(CharacterBodyPartName(part));
+            if (value != body->end() && value->is_number())
+                vitals.body.damage[i] = value->get<float>();
+        }
+        vitals.body.Normalize(vitals.maxHealth);
+    }
+
     nlohmann::json WriteWeaponBallistics(const WeaponComponent& w)
     {
         return { { "spread_degrees", w.spreadDegrees },
@@ -2127,6 +2180,8 @@ bool SceneManager::RemoveObject(Entity entity)
 // ============================================================================
 void SceneManager::Clear()
 {
+    m_combatArenaLoaded = false;
+
     // A worker owns its shared import state until it finishes. Dropping the
     // manager reference safely prevents a late CPU result from entering a new scene.
     m_asyncShipImport.reset();
@@ -2187,7 +2242,8 @@ void SceneManager::ReleasePhysicsRuntime() noexcept
 // Р—РґРµСЃСЊ РјРѕР¶РЅРѕ РґРѕР±Р°РІРёС‚СЊ РґСЂСѓРіРёРµ СЃРёСЃС‚РµРјС‹: С„РёР·РёРєСѓ, Р°РЅРёРјР°С†РёРё, СЃРєСЂРёРїС‚С‹.
 // ============================================================================
 void SceneManager::UpdateAll(float deltaTime, Entity player,
-    CameraClass* previewCamera, btDynamicsWorld* previewWorld)
+    CameraClass* previewCamera, btDynamicsWorld* previewWorld,
+    Entity studioPreviewEntity, float studioPreviewDeltaTime)
 {
     // РЈ РёРјРїРѕСЂС‚РёСЂРѕРІР°РЅРЅРѕРіРѕ РєРѕСЂР°Р±Р»СЏ РґРµС‚Р°Р»Рё РїРѕРєР° С…СЂР°РЅСЏС‚ world transform.
     // РџРѕСЌС‚РѕРјСѓ Р»СЋР±РѕРµ РїРµСЂРµРјРµС‰РµРЅРёРµ ShipRoot РїРµСЂРµРЅРѕСЃРёРј РЅР° РІСЃРµ ShipPart РїРѕ delta.
@@ -2224,7 +2280,8 @@ void SceneManager::UpdateAll(float deltaTime, Entity player,
         }
     }
 
-    AnimationSystem::Update(m_registry, deltaTime);
+    AnimationSystem::Update(m_registry, deltaTime,
+        studioPreviewEntity, studioPreviewDeltaTime);
     WeaponIKSystem::Update(m_registry);
     PlayerPunchSystem::ApplyIK(m_registry, previewCamera, previewWorld);
     FirstPersonViewSystem::UpdateBoneAttachments(m_registry);
@@ -3793,6 +3850,8 @@ json SceneManager::SerializeObject(Entity entity, int id)
             m_registry.GetComponent<CharacterVitalsComponent>(entity))
         {
             objJson["player_health"] = vitals->health;
+            objJson["body_damage"] = WriteBodyDamage(*vitals);
+            objJson["body_layout"] = WriteBodyLayout(vitals->body);
             objJson["player_stamina"] = vitals->stamina;
             objJson["player_oxygen"] = vitals->oxygen;
             objJson["player_max_health"] = vitals->maxHealth;
@@ -3944,6 +4003,8 @@ json SceneManager::SerializeObject(Entity entity, int id)
             m_registry.GetComponent<CharacterVitalsComponent>(entity))
         {
             objJson["npc_health"] = vitals->health;
+            objJson["body_damage"] = WriteBodyDamage(*vitals);
+            objJson["body_layout"] = WriteBodyLayout(vitals->body);
             objJson["npc_max_health"] = vitals->maxHealth;
             objJson["npc_oxygen"] = vitals->oxygen;
             objJson["npc_max_oxygen"] = vitals->maxOxygen;
@@ -4036,6 +4097,8 @@ json SceneManager::SerializeObject(Entity entity, int id)
                 objJson["npc_module_incoming_fire_reaction"] =
                     modules->incomingFireReaction;
                 objJson["npc_module_squad_tactics"] = modules->squadTactics;
+                objJson["npc_module_pair_wander"] = modules->pairWander;
+                objJson["npc_module_squad_radio"] = modules->squadRadio;
             }
         }
     }
@@ -4496,11 +4559,187 @@ bool SceneManager::LoadScene(const std::string& filename,
     // Temporary GUN <-> CAPTAIN staircase portal is idempotent: if it was
     // already saved (or replaced by a real door), this call creates nothing.
     ConnectDefaultShipRooms();
+    m_combatArenaLoaded = fs::path(filename).filename() == CombatArenaFilename;
     return true;
 }
 
+Entity SceneManager::SpawnArenaCharacter(ArenaCharacter kind, ID3D11Device* device,
+    ID3D11DeviceContext* deviceContext, std::string& status,
+    const DirectX::XMFLOAT3* scenarioPosition)
+{
+    if (!m_combatArenaLoaded && !scenarioPosition)
+    {
+        status = "Open the training arena before spawning test characters.";
+        return INVALID_ENTITY;
+    }
+
+    const bool player = kind == ArenaCharacter::Player;
+    const FactionId faction = player ? FactionId::Trade
+        : kind == ArenaCharacter::Iridian ? FactionId::Iridian : FactionId::Sirius;
+    constexpr auto noEntity = static_cast<uint32_t>(INVALID_ENTITY);
+    std::unordered_set<Entity> spawned;
+    try
+    {
+        // The shipped arena authoring data is the preset. Using the normal
+        // scene loader preserves animation, inventory, weapon profile and FP
+        // setup, and keeps spawns independent of the state of live NPCs.
+        std::ifstream file(CombatArenaFilename);
+        if (!file)
+            throw std::runtime_error("Arena preset file is missing");
+        const auto scene = json::parse(file);
+        const auto& objects = scene.at("objects");
+        const auto find = [&](auto predicate) -> const json* {
+            const auto found = std::find_if(objects.begin(), objects.end(), predicate);
+            return found == objects.end() ? nullptr : &*found;
+        };
+        const auto* actorPreset = find([&](const json& object) {
+            return player ? object.value("has_player_tag", false)
+                : object.value("has_npc_combat", false) &&
+                    object.value("faction_id", -1) == static_cast<int>(faction);
+        });
+        if (!actorPreset)
+            throw std::runtime_error("Character preset is missing");
+        const auto actorId = actorPreset->at("entity_id").get<uint32_t>();
+        const auto weaponId = actorPreset->at("equipped_weapon").get<uint32_t>();
+        const auto* weaponPreset = find([&](const json& object) {
+            return object.value("entity_id", noEntity) == weaponId &&
+                object.value("has_weapon", false) &&
+                object.value("weapon_owner", noEntity) == actorId;
+        });
+        const auto* armsPreset = player ? find([&](const json& object) {
+            return object.value("has_first_person_view", false) &&
+                object.value("first_person_owner", noEntity) == actorId;
+        }) : nullptr;
+        if (!weaponPreset || (player && !armsPreset))
+            throw std::runtime_error("The character's equipped rifle or first-person arms are missing");
+
+        // The ends of the bundled arena have open bays beyond the approach
+        // walls. Try these slots in order, skipping live characters in each
+        // slot even before the editor has built their physics controllers.
+        // The batch fixture supplies explicit grid positions. Editor spawns
+        // keep the existing free-slot placement.
+        XMFLOAT3 position = scenarioPosition ? *scenarioPosition : XMFLOAT3{};
+        const float xDirection = kind == ArenaCharacter::Sirius ? 1.0f : -1.0f;
+        const float zDirection = kind == ArenaCharacter::Iridian ? 1.0f : -1.0f;
+        bool hasPosition = scenarioPosition != nullptr;
+        for (const float row : {12.0f, 14.5f})
+        {
+            if (hasPosition)
+                break;
+            for (const float column : {4.5f, 7.0f, 9.5f, -4.5f, -7.0f, -9.5f})
+            {
+                const XMFLOAT3 candidate{ column * xDirection,
+                    actorPreset->at("position").at("y").get<float>(), row * zDirection };
+                bool occupied = false;
+                m_registry.ForEach<CharacterController, TransformComponent>(
+                    [&](Entity entity, CharacterController&, TransformComponent& transform)
+                    {
+                        if (!m_registry.HasComponent<ActiveComponent>(entity) ||
+                            (player && m_registry.HasComponent<PlayerGameTag>(entity)))
+                            return;
+                        const float dx = transform.position.x - candidate.x;
+                        const float dz = transform.position.z - candidate.z;
+                        occupied |= dx * dx + dz * dz < 1.44f &&
+                            std::abs(transform.position.y - candidate.y) < 2.0f;
+                    });
+                if (occupied)
+                    continue;
+                position = candidate;
+                hasPosition = true;
+                break;
+            }
+            if (hasPosition)
+                break;
+        }
+        if (!hasPosition)
+            throw std::runtime_error("All spawn positions on this side are occupied");
+
+        json actorData = *actorPreset;
+        actorData["position"] = { {"x", position.x}, {"y", position.y}, {"z", position.z} };
+        actorData["active"] = true;
+        actorData["invulnerable"] = false;
+        actorData["has_faction"] = true;
+        actorData["faction_id"] = static_cast<int>(faction);
+        const std::string vitalsPrefix = player ? "player_" : "npc_";
+        for (const std::string stat : {"health", "stamina", "oxygen"})
+            actorData[vitalsPrefix + stat] = actorData.value(vitalsPrefix + "max_" + stat, 100.0f);
+
+        std::unordered_map<uint32_t, Entity> remap;
+        const auto restore = [&](const json& data) {
+            const Entity entity = m_registry.CreateEntity();
+            spawned.insert(entity);
+            DeserializeObject(data, device, deviceContext, entity);
+            const auto* mesh = m_registry.GetComponent<MeshRendererComponent>(entity);
+            if (!mesh || !mesh->model)
+                throw std::runtime_error("The arena character or equipment model could not be loaded");
+            remap[data.at("entity_id").get<uint32_t>()] = entity;
+            return entity;
+        };
+        const Entity actor = restore(actorData);
+        const Entity weaponEntity = restore(*weaponPreset);
+        if (armsPreset)
+            restore(*armsPreset);
+        RemapEntityReferences(remap, spawned);
+
+        auto* equipped = m_registry.GetComponent<EquippedWeaponComponent>(actor);
+        auto* inventory = m_registry.GetComponent<InventoryComponent>(actor);
+        auto* weapon = m_registry.GetComponent<WeaponComponent>(weaponEntity);
+        if (!equipped || !inventory || !weapon ||
+            equipped->weapon != weaponEntity || inventory->GetActiveItem() != weaponEntity)
+            throw std::runtime_error("Could not equip the arena preset's rifle");
+        weapon->ammoInMagazine = weapon->magazineSize;
+        if (!player)
+        {
+            // Arena reinforcements can join a teammate immediately. An actor
+            // without an eligible partner still uses its individual decisions.
+            auto* modules = m_registry.GetComponent<NpcCombatModulesComponent>(actor);
+            if (!modules)
+                throw std::runtime_error("The NPC preset has no combat modules");
+            modules->ApplyPreset(NpcCombatModulePreset::Squad);
+        }
+
+        auto* name = m_registry.GetComponent<NameComponent>(actor);
+        if (!name)
+            throw std::runtime_error("The arena preset is unnamed");
+        name->name = player ? "Arena Player" : name->name + " #" + std::to_string(actor);
+        status = "Ready: " + name->name + " with a loaded rifle.";
+
+        if (player)
+        {
+            // Commit replacement only after a complete spawn. Play mode and
+            // its camera assume a single PlayerGameTag and FP owner.
+            std::unordered_set<Entity> oldPlayers;
+            m_registry.ForEach<PlayerGameTag>([&](Entity entity, PlayerGameTag&) {
+                if (entity != actor)
+                    oldPlayers.insert(entity);
+            });
+            std::unordered_set<Entity> remove = oldPlayers;
+            m_registry.ForEach<FirstPersonViewComponent>([&](Entity entity, FirstPersonViewComponent& view) {
+                if (oldPlayers.contains(view.owner))
+                    remove.insert(entity);
+            });
+            m_registry.ForEach<WeaponOwnerComponent>([&](Entity entity, WeaponOwnerComponent& owner) {
+                if (oldPlayers.contains(owner.owner))
+                    remove.insert(entity);
+            });
+            for (Entity entity : remove)
+                RemoveObject(entity);
+        }
+        return actor;
+    }
+    catch (const std::exception& error)
+    {
+        for (Entity entity : spawned)
+            if (!RemoveObject(entity))
+                m_registry.DestroyEntity(entity);
+        status = "Arena spawn failed: ";
+        status += error.what();
+        return INVALID_ENTITY;
+    }
+}
+
 Entity SceneManager::DeserializeObject(const json& j, ID3D11Device* device,
-    ID3D11DeviceContext* deviceContext)
+    ID3D11DeviceContext* deviceContext, Entity entity)
 {
     auto readVec3Array = [](const json& value, const XMFLOAT3& fallback) -> XMFLOAT3
     {
@@ -4518,7 +4757,7 @@ Entity SceneManager::DeserializeObject(const json& j, ID3D11Device* device,
         };
     };
 
-    Entity e = m_registry.CreateEntity();
+    const Entity e = entity == INVALID_ENTITY ? m_registry.CreateEntity() : entity;
 
     TransformComponent transform;
     if (j.contains("position")) transform.position = readVec3Object(j["position"], transform.position);
@@ -5182,6 +5421,7 @@ Entity SceneManager::DeserializeObject(const json& j, ID3D11Device* device,
         vitals.maxStamina = j.value("player_max_stamina", j.value("Max_Stamina", vitals.maxStamina));
         vitals.maxOxygen = j.value("player_max_oxygen", j.value("Max_Oxygen", vitals.maxOxygen));
         vitals.health = j.value("player_health", j.value("Current_Health", vitals.health));
+        ReadBodyDamage(j, vitals);
         vitals.stamina = j.value("player_stamina", j.value("Current_Stamina", vitals.stamina));
         vitals.oxygen = j.value("player_oxygen", j.value("Current_Oxygen", vitals.oxygen));
         vitals.oxygenChangePerSecond = j.value(
@@ -5392,6 +5632,7 @@ Entity SceneManager::DeserializeObject(const json& j, ID3D11Device* device,
         CharacterVitalsComponent vitals;
         vitals.maxHealth = j.value("npc_max_health", vitals.maxHealth);
         vitals.health = j.value("npc_health", vitals.health);
+        ReadBodyDamage(j, vitals);
         vitals.maxOxygen = j.value("npc_max_oxygen", vitals.maxOxygen);
         vitals.oxygen = j.value("npc_oxygen", vitals.oxygen);
         vitals.maxStamina = j.value("npc_max_stamina", vitals.maxStamina);
@@ -5531,6 +5772,8 @@ Entity SceneManager::DeserializeObject(const json& j, ID3D11Device* device,
                     modules.incomingFireReaction);
                 modules.squadTactics = j.value(
                     "npc_module_squad_tactics", modules.squadTactics);
+                modules.pairWander = j.value("npc_module_pair_wander", modules.pairWander);
+                modules.squadRadio = j.value("npc_module_squad_radio", modules.squadRadio);
                 m_registry.AddComponent<NpcCombatModulesComponent>(e, modules);
             }
             else if (isLegacyScene)

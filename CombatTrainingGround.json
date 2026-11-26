@@ -40,9 +40,9 @@
         "z": -0.0020864156540483236
       },
       "scale": {
-        "x": 5.5,
+        "x": 2.5,
         "y": 1.0,
-        "z": 5.5
+        "z": 3.15
       },
       "shader_type": 3,
       "texture_path": "assets/texture/stone.tga",
@@ -425,7 +425,7 @@
         4294967295
       ],
       "invulnerable": false,
-      "model_path": "C:\\Users\\karin\\OneDrive\\Desktop\\DX_FrameWork\\DX_FrameWork\\assets\\model\\Kevin_Combat_Game.glb",
+      "model_path": "assets/model/Kevin_Combat_Game.glb",
       "movement_current_speed": 0.0,
       "movement_move_speed": 3.5,
       "movement_rotation_speed": 5.0,
@@ -467,9 +467,9 @@
       "player_punch_reach": 1.340000033378601,
       "player_stamina": 100.0,
       "position": {
-        "x": 0.0,
+        "x": -4.0,
         "y": 3.0,
-        "z": -10.0
+        "z": -11.5
       },
       "rotation": {
         "x": 0.0,
@@ -1162,7 +1162,7 @@
       "has_npc": true,
       "id": 11,
       "invulnerable": true,
-      "model_path": "C:\\Users\\karin\\OneDrive\\Desktop\\DX_FrameWork\\DX_FrameWork\\assets\\model\\Kevin_Combat_Game.glb",
+      "model_path": "assets/model/Kevin_Combat_Game.glb",
       "movement_current_speed": 0.0,
       "movement_move_speed": 2.0,
       "movement_rotation_speed": 5.0,
@@ -1241,7 +1241,9 @@
       "npc_module_dynamic_cover": false,
       "npc_module_moving_fire": false,
       "npc_module_incoming_fire_reaction": false,
-      "npc_module_squad_tactics": false,
+      "npc_module_squad_tactics": true,
+      "npc_module_pair_wander": false,
+      "npc_module_squad_radio": true,
       "has_npc_tactical": true,
       "npc_squad_id": 1,
       "npc_tactical_selected_style": 1,
@@ -1642,7 +1644,7 @@
       "has_npc": true,
       "id": 12,
       "invulnerable": true,
-      "model_path": "C:\\Users\\karin\\OneDrive\\Desktop\\DX_FrameWork\\DX_FrameWork\\assets\\model\\Kevin_Combat_Game.glb",
+      "model_path": "assets/model/Kevin_Combat_Game.glb",
       "movement_current_speed": 0.0,
       "movement_move_speed": 2.0,
       "movement_rotation_speed": 5.0,
@@ -1721,7 +1723,9 @@
       "npc_module_dynamic_cover": false,
       "npc_module_moving_fire": false,
       "npc_module_incoming_fire_reaction": false,
-      "npc_module_squad_tactics": false,
+      "npc_module_squad_tactics": true,
+      "npc_module_pair_wander": false,
+      "npc_module_squad_radio": true,
       "has_npc_tactical": true,
       "npc_squad_id": 1,
       "npc_tactical_selected_style": 1,
@@ -2430,6 +2434,178 @@
         "x": 0.7,
         "y": 1.9,
         "z": 2.0
+      },
+      "has_rigidbody": true,
+      "rb_mass": 0.0,
+      "rb_is_dynamic": false,
+      "rb_is_kinematic": false,
+      "rb_shape_type": 0,
+      "rb_use_manual_size": false,
+      "rb_shape_size": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "rb_shape_radius": 0.5,
+      "rb_friction": 0.8,
+      "rb_linear_damping": 0.0,
+      "rb_angular_damping": 0.0,
+      "rb_enable_ccd": false,
+      "rb_is_compound": false,
+      "rb_compound_elements": [],
+      "rb_collision_model_path": ""
+    },
+    {
+      "active": true,
+      "entity_id": 43,
+      "id": 43,
+      "object_name": "West Perimeter Wall",
+      "model_path": "assets/model/cube.obj",
+      "texture_path": "assets/texture/stone.tga",
+      "shader_type": 3,
+      "position": {
+        "x": -15.1,
+        "y": 3.9,
+        "z": 0.0
+      },
+      "rotation": {
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "scale": {
+        "x": 0.5,
+        "y": 1.9,
+        "z": 13.7
+      },
+      "has_rigidbody": true,
+      "rb_mass": 0.0,
+      "rb_is_dynamic": false,
+      "rb_is_kinematic": false,
+      "rb_shape_type": 0,
+      "rb_use_manual_size": false,
+      "rb_shape_size": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "rb_shape_radius": 0.5,
+      "rb_friction": 0.8,
+      "rb_linear_damping": 0.0,
+      "rb_angular_damping": 0.0,
+      "rb_enable_ccd": false,
+      "rb_is_compound": false,
+      "rb_compound_elements": [],
+      "rb_collision_model_path": ""
+    },
+    {
+      "active": true,
+      "entity_id": 44,
+      "id": 44,
+      "object_name": "East Perimeter Wall",
+      "model_path": "assets/model/cube.obj",
+      "texture_path": "assets/texture/stone.tga",
+      "shader_type": 3,
+      "position": {
+        "x": 15.1,
+        "y": 3.9,
+        "z": 0.0
+      },
+      "rotation": {
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "scale": {
+        "x": 0.5,
+        "y": 1.9,
+        "z": 13.7
+      },
+      "has_rigidbody": true,
+      "rb_mass": 0.0,
+      "rb_is_dynamic": false,
+      "rb_is_kinematic": false,
+      "rb_shape_type": 0,
+      "rb_use_manual_size": false,
+      "rb_shape_size": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "rb_shape_radius": 0.5,
+      "rb_friction": 0.8,
+      "rb_linear_damping": 0.0,
+      "rb_angular_damping": 0.0,
+      "rb_enable_ccd": false,
+      "rb_is_compound": false,
+      "rb_compound_elements": [],
+      "rb_collision_model_path": ""
+    },
+    {
+      "active": true,
+      "entity_id": 45,
+      "id": 45,
+      "object_name": "North Perimeter Wall",
+      "model_path": "assets/model/cube.obj",
+      "texture_path": "assets/texture/stone.tga",
+      "shader_type": 3,
+      "position": {
+        "x": 0.0,
+        "y": 3.9,
+        "z": 13.7
+      },
+      "rotation": {
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "scale": {
+        "x": 15.1,
+        "y": 1.9,
+        "z": 0.5
+      },
+      "has_rigidbody": true,
+      "rb_mass": 0.0,
+      "rb_is_dynamic": false,
+      "rb_is_kinematic": false,
+      "rb_shape_type": 0,
+      "rb_use_manual_size": false,
+      "rb_shape_size": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "rb_shape_radius": 0.5,
+      "rb_friction": 0.8,
+      "rb_linear_damping": 0.0,
+      "rb_angular_damping": 0.0,
+      "rb_enable_ccd": false,
+      "rb_is_compound": false,
+      "rb_compound_elements": [],
+      "rb_collision_model_path": ""
+    },
+    {
+      "active": true,
+      "entity_id": 46,
+      "id": 46,
+      "object_name": "South Perimeter Wall",
+      "model_path": "assets/model/cube.obj",
+      "texture_path": "assets/texture/stone.tga",
+      "shader_type": 3,
+      "position": {
+        "x": 0.0,
+        "y": 3.9,
+        "z": -13.7
+      },
+      "rotation": {
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "scale": {
+        "x": 15.1,
+        "y": 1.9,
+        "z": 0.5
       },
       "has_rigidbody": true,
       "rb_mass": 0.0,

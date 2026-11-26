@@ -30,7 +30,8 @@ public:
         return clip.duration / ticksPerSecond;
     }
 
-    static void Update(ECSRegistry& registry, float deltaTime)
+    static void Update(ECSRegistry& registry, float deltaTime,
+        Entity previewOnly = INVALID_ENTITY)
     {
         // Порядок выбора анимации внутри одной сущности:
         // 1. Определяем обычную анимацию движения: ожидание, шаг или бег.
@@ -41,11 +42,14 @@ public:
         registry.ForEach<AnimationComponent, CharacterMovement>(
             [&](Entity entity, AnimationComponent& anim, CharacterMovement& movement)
             {
+                if (previewOnly != INVALID_ENTITY && entity != previewOnly)
+                    return;
                 // Неактивная сущность не должна оставлять зависший слой рук
                 // или неисполненный одноразовый запрос.
                 if (!registry.HasComponent<ActiveComponent>(entity))
                 {
                     anim.isPlaying = false;
+                    anim.peekPlaybackDirection = 0;
                     anim.upperBodyAnimationIndex = -1;
                     anim.rifleAnimationWeapon = INVALID_ENTITY;
                     anim.rifleShotTimeRemaining = 0.0f;
@@ -81,6 +85,7 @@ public:
                     return;
 
                 auto& model = *mesh->model;
+                const AnimationState previousState = anim.currentState;
 
                 // Индексы клипов привязаны к конкретной модели. Поэтому ищем их
                 // заново после замены файла модели, а не полагаемся на старое значение.
@@ -361,30 +366,27 @@ public:
                         (anim.oneShotState == AnimationState::Punch &&
                             anim.oneShotTimeRemaining > 0.0f));
 
-                if (npcTactical && npcBrain &&
+                // Тактические данные задают фазу и сторону. Контроллер позы
+                // разрешает клип по экипировке и состоянию анимации.
+                int requestedPeek = -1;
+                AnimationState peekState = AnimationState::Idle;
+                if (npcTactical && npcBrain && rifleEquipped && !pistolEquipped &&
                     NpcCombatDecisionRules::CanUsePeekPose(
                         npcTactical->isPeeking,
                         npcTactical->exposed,
                         movement.isMoving,
                         npcBrain->state) &&
-                    npcTactical->peekState == NpcTacticalComponent::PeekSide::left &&
-                    rifleEquipped)
+                    npcTactical->peekState != NpcTacticalComponent::PeekSide::none)
                 {
-                    // Выглядывание — полнотелая винтовочная поза, поэтому
-                    // отдельный верхний слой оружия поверх неё не нужен.
-                    const int peekLeft = resolve(AnimationState::RiflePeekLeft);
-                    if (peekLeft >= 0)
-                    {
-                        base = peekLeft;
-                        upper = -1;
-                        anim.currentState = AnimationState::RiflePeekLeft;
-                    }
+                    peekState = npcTactical->peekState == NpcTacticalComponent::PeekSide::right
+                        ? AnimationState::RiflePeekRight : AnimationState::RiflePeekLeft;
+                    requestedPeek = resolve(peekState);
                 }
 
                 // Единый блок приседа работает и для игрока, и для NPC.
                 // crouchPose выше уже получил состояние из правильного источника.
                 // Тип оружия и движение определяют конкретный вариант клипа.
-                else if (anim.crouchPose && !unarmedPunchActive && !unarmedNpcCombat)
+                if (requestedPeek < 0 && anim.crouchPose && !unarmedPunchActive && !unarmedNpcCombat)
                 {
                     const AnimationState crouchState = pistolEquipped
                         ? (movement.isMoving ? AnimationState::CrouchPistolWalk : AnimationState::CrouchPistolIdle)
@@ -438,6 +440,20 @@ public:
                 {
                     anim.searchAnimationActive = false;
                     anim.searchAnimationTimeRemaining = 0.0f;
+                }
+
+                const bool returnFromPeek = requestedPeek < 0 && rifleEquipped && !pistolEquipped &&
+                    anim.peekPlaybackDirection != 0 && anim.currentTime > 0.0f &&
+                    (previousState == AnimationState::RiflePeekLeft ||
+                     previousState == AnimationState::RiflePeekRight) &&
+                    resolve(previousState) == anim.animationIndex;
+                anim.peekPlaybackDirection = 0;
+                if (!anim.socketPreviewEnabled && (requestedPeek >= 0 || returnFromPeek))
+                {
+                    anim.peekPlaybackDirection = returnFromPeek ? -1 : 1;
+                    base = returnFromPeek ? anim.animationIndex : requestedPeek;
+                    upper = -1;
+                    anim.currentState = returnFromPeek ? previousState : peekState;
                 }
 
                 // --- Студия анимации. Предпросмотр намеренно последний: он

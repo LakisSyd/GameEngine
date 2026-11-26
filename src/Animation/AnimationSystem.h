@@ -11,7 +11,8 @@ public:
     // Обновляет все анимации в сцене.
     // Важно: время анимации накапливается только в AssimpModelClass::UpdateAnimation,
     // чтобы не ускорять клипы двойным deltaTime.
-    static void Update(ECSRegistry& registry, float deltaTime)
+    static void Update(ECSRegistry& registry, float deltaTime,
+        Entity previewEntity = INVALID_ENTITY, float previewDeltaTime = 0.0f)
     {
         auto& animPool = registry.GetComponents<AnimationComponent>();
         auto& meshPool = registry.GetComponents<MeshRendererComponent>();
@@ -49,9 +50,13 @@ public:
                 if (animComp.socketPreviewBlendEnabled)
                     animComp.upperBodyTime = animComp.socketPreviewUpperTime;
             }
+            // Game time is frozen in Animation Studio. Only its selected
+            // character advances on the editor clock; all other poses stay put.
+            const float clipDeltaTime = entity == previewEntity &&
+                animComp.socketPreviewEnabled ? previewDeltaTime : deltaTime;
             mesh->model->UpdateAnimation(animComp,
                 animComp.socketPreviewEnabled && !animComp.socketPreviewPlaying
-                    ? 0.0f : deltaTime);
+                    ? 0.0f : clipDeltaTime);
             if (animComp.socketPreviewEnabled && animComp.socketPreviewPlaying)
             {
                 if (!animComp.socketPreviewPunch &&

@@ -120,6 +120,16 @@ public:
         return req;
     }
 
+    enum class ArenaAction { None, Open, Run, SpawnIridian, SpawnSirius, SpawnPlayer };
+    ArenaAction ConsumeArenaAction()
+    {
+        const ArenaAction action = m_arenaAction;
+        m_arenaAction = ArenaAction::None;
+        return action;
+    }
+    void ReportArenaAction(const std::string& status, Entity spawned = INVALID_ENTITY,
+        bool sceneReplaced = false);
+
 
     PhysicsDebugSettings& GetPhysicsDebugSettings() { return m_debugSettings; }
 
@@ -136,6 +146,7 @@ public:
 
     bool WantCaptureMouse() const;
     bool WantTextInput() const;
+    bool IsAnimationStudioOpen() const { return m_socketStudioOpen; }
     Entity GetAnimationStudioTarget() const
     {
         return m_socketStudioOpen ? m_animationStudioTarget : INVALID_ENTITY;
@@ -231,6 +242,7 @@ private:
     ImportShipRequest m_importShipRequest;
     FileActionRequest m_saveRequest;
     FileActionRequest m_loadRequest;
+    ArenaAction m_arenaAction = ArenaAction::None;
 
 
     bool useSeparateCollisionMesh = false;

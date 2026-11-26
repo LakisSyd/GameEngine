@@ -33,14 +33,14 @@ public:
     // 📌 Публичный интерфейс для WinMain
     // Создаёт окно, инициализирует ввод и графику.
     // Возвращает false если хоть что-то не удалось инициализировать.
-    bool Initialize();
+    bool Initialize(const NpcBattleOptions* battleOptions = nullptr);
 
     // Освобождает все ресурсы в безопасном порядке (графика → ввод → окно).
     void Shutdown();
 
     // Запускает главный цикл: обрабатывает сообщения Windows и вызывает Frame().
     // Работает до получения WM_QUIT или пока Frame() не вернёт false.
-    void Run();
+    bool Run();
 
     // 📌 Обработчик сообщений Windows — маршрутизирует события в класс
     // 💡 Вызывается из глобальной функции WndProc (см. ниже)
@@ -53,7 +53,7 @@ private:
 
     // Регистрирует класс окна и создаёт окно нужного размера.
     // Записывает реальные размеры экрана в screenWidth / screenHeight.
-    void InitializeWindows(int& screenWidth, int& screenHeight);
+    void InitializeWindows(int& screenWidth, int& screenHeight, bool hidden);
 
     // Уничтожает окно и снимает регистрацию класса окна.
     void ShutdownWindows();
@@ -62,6 +62,7 @@ private:
     LPCWSTR   m_applicationName = nullptr;
     HINSTANCE m_hinstance = nullptr;
     HWND      m_hwnd = nullptr;
+    bool m_batchMode = false;
 
     // ── Подсистемы ──────────────────────────────────────────────────────────
     // SystemClass владеет InputClass через unique_ptr — автоочистка
