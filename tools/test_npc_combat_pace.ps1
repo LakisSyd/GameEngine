@@ -13,7 +13,7 @@ function Write-Json($path, $data) {
     [IO.File]::WriteAllText($path, (ConvertTo-Json -InputObject $data -Depth 100), [Text.UTF8Encoding]::new($false))
 }
 $template = Join-Path $dir 'template.json'
-& (Join-Path $project 'scripts/build_npc_cover_fixture.ps1') -Scene (Join-Path $project 'CombatTrainingGround.json') -Output $template
+& (Join-Path $project 'scripts/build_npc_cover_fixture.ps1') -Scene (Join-Path $project 'levels/CombatTrainingGround.json') -Output $template
 $actions = Join-Path $dir 'actions.json'
 Write-Json $actions @(@{tick=1; faction='sirius'; actor=0; action='hold'})
 $cases = foreach ($mode in @('armed_walk','module_off','return_fire')) {

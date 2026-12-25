@@ -2,10 +2,10 @@
 
 #include "Components.h"
 #include "ECSRegistry.h"
-#include "NPCComponents.h"
-#include "Gameplay/AI/NpcCombatDecisionRules.h"
-#include "Gameplay/AI/NpcCombatMath.h"
-#include "Gameplay/AI/NpcCombatModules.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
+#include "Gameplay/AI/Decisions/NpcCombatDecisionRules.h"
+#include "Gameplay/AI/Combat/NpcCombatMath.h"
+#include "Gameplay/AI/Components/NpcCombatModules.h"
 #include <DirectXMath.h>
 #include <cmath>
 constexpr float ModelForwardOffset = DirectX::XM_PI; // 180 degrees, model faces backward.
@@ -13,6 +13,8 @@ constexpr float ModelForwardOffset = DirectX::XM_PI; // 180 degrees, model faces
 class CharacterFacingSystem
 {
 public:
+    // Выбирает единственный источник направления на текущем кадре: движение,
+    // видимую цель, свежий squad hint либо приблизительное направление огня.
     static void Update(ECSRegistry& registry, float deltaTime)
     {
         registry.ForEach<CharacterMovement>(
@@ -109,14 +111,27 @@ public:
                 }
                 else if (brain && combat && tactical && modules && modules->perception &&
                     !brain->command.IsActive() && !combat->targetVisible &&
-                    !combat->hasLastKnownPosition && tactical->squadHintTime > 0.0f &&
                     (brain->state == NpcState::Idle || brain->state == NpcState::Wandering ||
-                        brain->state == NpcState::Patrolling))
+                        brain->state == NpcState::Patrolling) &&
+                    ((tactical->squadHintTime > 0.0f &&
+                        tactical->squadHintSource != INVALID_ENTITY &&
+                        tactical->squadHintTarget != INVALID_ENTITY) ||
+                     (tactical->role != NpcSquadRole::None &&
+                        brain->squadAssistActive &&
+                        brain->squadAssistMemoryTime > 0.0f)))
                 {
-                    // Сообщение задаёт только направление взгляда. В следующем
-                    // кадре собственный сектор обзора и лучи снова проверят цель.
-                    dir = {tactical->squadHintPosition.x - transform->position.x, 0.0f,
-                        tactical->squadHintPosition.z - transform->position.z};
+                    // Свежий доклад задаёт направление напрямую. После его
+                    // истечения участник отряда продолжает смотреть в
+                    // сохранённую точку помощи: иначе после обхода он снова
+                    // отворачивается и не может лично подтвердить цель.
+                    const bool freshHint = tactical->squadHintTime > 0.0f &&
+                        tactical->squadHintSource != INVALID_ENTITY &&
+                        tactical->squadHintTarget != INVALID_ENTITY;
+                    const auto& reportedPoint = freshHint
+                        ? tactical->squadHintPosition
+                        : brain->squadAssistContact;
+                    dir = {reportedPoint.x - transform->position.x, 0.0f,
+                        reportedPoint.z - transform->position.z};
                     hasFacingDirection = true;
                 }
                 if (!hasFacingDirection)

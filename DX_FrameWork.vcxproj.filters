@@ -115,9 +115,6 @@
     <Filter Include="Gameplay\WorldEvent">
       <UniqueIdentifier>{5153c210-9d95-4ffa-ac69-e9d71cbcc18e}</UniqueIdentifier>
     </Filter>
-    <Filter Include="Gameplay\NPC\AI">
-      <UniqueIdentifier>{c399e297-8cb2-4095-bf3d-1bf488eced1d}</UniqueIdentifier>
-    </Filter>
     <Filter Include="Gameplay\Lighting">
       <UniqueIdentifier>{c30b6c36-958a-447e-8b27-e6ec685a3a4a}</UniqueIdentifier>
     </Filter>
@@ -126,53 +123,62 @@
     <ClInclude Include="DebugHud.h">
       <Filter>Debug</Filter>
     </ClInclude>
-    <ClCompile Include="src\Gameplay\AI\NpcNavMeshSystem.cpp">
-      <Filter>Gameplay\NPC</Filter>
+    <ClCompile Include="src\Gameplay\AI\Navigation\NpcNavMeshSystem.cpp">
+      <Filter>Gameplay\NPC\Navigation</Filter>
     </ClCompile>
-    <ClInclude Include="src\Gameplay\AI\NpcNavMeshSystem.h">
-      <Filter>Gameplay\NPC</Filter>
+    <ClInclude Include="src\Gameplay\AI\Navigation\NpcNavMeshSystem.h">
+      <Filter>Gameplay\NPC\Navigation</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\CrewTaskCoordinator.h">
-      <Filter>Gameplay\NPC</Filter>
+    <ClInclude Include="src\Gameplay\AI\Crew\CrewTaskCoordinator.h">
+      <Filter>Gameplay\NPC\Crew</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcCombatDecisionRules.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\AI\NpcMedicalRules.h">
+      <Filter>Gameplay\NPC\Medical</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcEngagementPosition.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\Medical\MedicalTreatment.h">
+      <Filter>Gameplay\NPC\Medical</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcCombatMath.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\Medical\NpcMedicalEvacuation.h">
+      <Filter>Gameplay\NPC\Medical</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcCombatModules.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\AI\Decisions\NpcCombatDecisionRules.h">
+      <Filter>Gameplay\NPC\Decisions</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcCombatModuleSystem.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\AI\Combat\NpcEngagementPosition.h">
+      <Filter>Gameplay\NPC\Combat</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcCombatDebugCommandSystem.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\AI\Combat\NpcCombatMath.h">
+      <Filter>Gameplay\NPC\Combat</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcCoverLifecycle.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\AI\Components\NpcCombatModules.h">
+      <Filter>Gameplay\NPC\Components</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcCoverTransitionDecision.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\AI\Decisions\NpcCombatModuleSystem.h">
+      <Filter>Gameplay\NPC\Decisions</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcCoverReservations.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\AI\Debug\NpcCombatDebugCommandSystem.h">
+      <Filter>Gameplay\NPC\Debug</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcCoverProtection.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverLifecycle.h">
+      <Filter>Gameplay\NPC\Cover</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcBattleTelemetry.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverTransitionDecision.h">
+      <Filter>Gameplay\NPC\Cover</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcBattleDiagnostics.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverReservations.h">
+      <Filter>Gameplay\NPC\Cover</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcSimulationStudio.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverProtection.h">
+      <Filter>Gameplay\NPC\Cover</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Debug\NpcBattleTelemetry.h">
+      <Filter>Gameplay\NPC\Debug</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Debug\NpcBattleDiagnostics.h">
+      <Filter>Gameplay\NPC\Debug</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Debug\NpcSimulationStudio.h">
+      <Filter>Gameplay\NPC\Debug</Filter>
     </ClInclude>
     <ClInclude Include="src\Gameplay\Lighting\SpotLightComponent.h">
       <Filter>Gameplay\Lighting</Filter>
@@ -384,8 +390,8 @@
     <ClCompile Include="src\Render\Shader\TerrainBlendShaderClass.cpp">
       <Filter>Исходные файлы</Filter>
     </ClCompile>
-    <ClInclude Include="NPCComponents.h">
-      <Filter>Gameplay\NPC</Filter>
+    <ClInclude Include="src\Gameplay\AI\Components\NPCComponents.h">
+      <Filter>Gameplay\NPC\Components</Filter>
     </ClInclude>
     <ClInclude Include="CharacterVitalsComponent.h">
       <Filter>Gameplay</Filter>
@@ -396,29 +402,56 @@
     <ClInclude Include="CharacterBodyDebug.h">
       <Filter>Gameplay</Filter>
     </ClInclude>
-    <ClInclude Include="NpcCommandSystem.h">
+    <ClInclude Include="src\Gameplay\AI\Decisions\NpcCommandSystem.h">
+      <Filter>Gameplay\NPC\Decisions</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Decisions\NpcUtilitySystem.h">
+      <Filter>Gameplay\NPC\Decisions</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Navigation\StateSystem.h">
+      <Filter>Gameplay\NPC\Navigation</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\NpcLogicFlow.h">
       <Filter>Gameplay\NPC</Filter>
     </ClInclude>
-    <ClInclude Include="NpcUtilitySystem.h">
-      <Filter>Gameplay\NPC</Filter>
+    <ClInclude Include="src\Gameplay\AI\Combat\NpcCombatSystem.h">
+      <Filter>Gameplay\NPC\Combat</Filter>
     </ClInclude>
-    <ClInclude Include="StateSystem.h">
-      <Filter>Gameplay\NPC</Filter>
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverSystem.h">
+      <Filter>Gameplay\NPC\Cover</Filter>
     </ClInclude>
-    <ClInclude Include="NpcCombatSystem.h">
-      <Filter>Gameplay\NPC</Filter>
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverQuery.h">
+      <Filter>Gameplay\NPC\Cover</Filter>
     </ClInclude>
-    <ClInclude Include="NpcCoverSystem.h">
-      <Filter>Gameplay\NPC</Filter>
+    <ClInclude Include="src\Gameplay\AI\Decisions\NpcTacticalDecisionSystem.h">
+      <Filter>Gameplay\NPC\Decisions</Filter>
     </ClInclude>
-    <ClInclude Include="NpcCoverQuery.h">
-      <Filter>Gameplay\NPC</Filter>
+    <ClInclude Include="src\Gameplay\AI\Squad\NpcSquadCombatSystem.h">
+      <Filter>Gameplay\NPC\Squad</Filter>
     </ClInclude>
-    <ClInclude Include="NpcTacticalDecisionSystem.h">
-      <Filter>Gameplay\NPC</Filter>
+    <ClInclude Include="EquipmentVisualComponent.h">
+      <Filter>Gameplay\Inventory</Filter>
     </ClInclude>
-    <ClInclude Include="src\Gameplay\AI\NpcSquadCombatSystem.h">
-      <Filter>Gameplay\NPC\AI</Filter>
+    <ClInclude Include="EquipmentVisualSystem.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="ItemDropSystem.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\ItemSpawn.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentPackages.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\ItemGrip.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\CarryPose.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\HeldPropSystem.h">
+      <Filter>Gameplay\Inventory</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
@@ -641,6 +674,9 @@
     <ClInclude Include="src\Animation\AnimationSystem.h">
       <Filter>Файлы заголовков</Filter>
     </ClInclude>
+    <ClInclude Include="src\Animation\AnimationProfile.h">
+      <Filter>Файлы заголовков</Filter>
+    </ClInclude>
     <ClInclude Include="src\Editor\DragDropSystem.h">
       <Filter>Файлы заголовков</Filter>
     </ClInclude>
@@ -655,6 +691,9 @@
     </ClInclude>
     <ClInclude Include="src\Core\PhysicsWorld.h">
       <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Physics\CharacterRagdoll.h">
+      <Filter>Physics</Filter>
     </ClInclude>
     <ClInclude Include="src\Physics\PhysicsRaycast.h">
       <Filter>Physics</Filter>
@@ -755,7 +794,43 @@
     <ClInclude Include="src\Gameplay\Interaction\TriggerActionSystem.h">
       <Filter>Gameplay\Interaction</Filter>
     </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\ContainerRegistry.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\Registry.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\ItemRegistry.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\HandsComponent.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\InventoryTypes.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentComponent.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentDefinition.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentInstance.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentRegistry.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentSlot.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentSystem.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
     <ClInclude Include="src\Gameplay\Inventory\InventoryComponent.h">
+      <Filter>Gameplay\Inventory</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\Inventory\InventoryJson.h">
       <Filter>Gameplay\Inventory</Filter>
     </ClInclude>
     <ClInclude Include="src\Gameplay\Inventory\InventorySystem.h">
@@ -771,6 +846,9 @@
       <Filter>Gameplay\Player</Filter>
     </ClInclude>
     <ClInclude Include="src\Gameplay\UI\GameHud.h">
+      <Filter>Gameplay\UI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\UI\InventoryHud.h">
       <Filter>Gameplay\UI</Filter>
     </ClInclude>
     <ClInclude Include="src\Gameplay\UI\GeneratorHud.h">
@@ -906,5 +984,106 @@
     <None Include="src\Render\Grass\grass_instanced.vs" />
     <None Include="src\Render\Shader\Ps\TerrainBlend.ps" />
     <None Include="src\Render\Shader\Vs\TerrainBlend.vs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="Gameplay\NPC\Components">
+      <UniqueIdentifier>{587a6382-def0-44af-af0e-5ac413e32471}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Gameplay\NPC\Combat">
+      <UniqueIdentifier>{61c21d2f-623e-4dea-9be3-05ec2579123c}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Gameplay\NPC\Decisions">
+      <UniqueIdentifier>{88a39ff8-202f-4a66-b1ae-85985e444b95}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Gameplay\NPC\Cover">
+      <UniqueIdentifier>{65e7b4d6-a760-4d27-9d85-7a514fb18210}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Gameplay\NPC\Navigation">
+      <UniqueIdentifier>{0e28dbd5-7278-4e85-a510-f0d5f9089667}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Gameplay\NPC\Squad">
+      <UniqueIdentifier>{8982fa09-da52-454f-a7ca-f4eab4edff71}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Gameplay\NPC\Debug">
+      <UniqueIdentifier>{2717d794-c329-45de-905d-921ff5b2d728}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Gameplay\NPC\Crew">
+      <UniqueIdentifier>{86fd687c-f139-4b2f-84c2-433295429b2b}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Gameplay\NPC\Medical">
+      <UniqueIdentifier>{873f8d45-5d35-4ae1-b0d9-09ab9c5e1061}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Gameplay\NPC\Lifecycle">
+      <UniqueIdentifier>{cb2c721d-4446-416f-88eb-aa568903868d}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Editor\Scenes">
+      <UniqueIdentifier>{de1d64ed-9d59-4bdd-b17d-9588d77ceb8a}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Gameplay\Combat\NpcRangedCombatSystem.h">
+      <Filter>Gameplay\NPC\Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcTacticalTimers.h">
+      <Filter>Gameplay\NPC\Cover</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Navigation\NpcCrowdSpacing.h">
+      <Filter>Gameplay\NPC\Navigation</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Navigation\NpcDoorwayGeometry.h">
+      <Filter>Gameplay\NPC\Navigation</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Navigation\NpcSpatialMath.h">
+      <Filter>Gameplay\NPC\Navigation</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Navigation\NpcRouteGeometry.h">
+      <Filter>Gameplay\NPC\Navigation</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Squad\NpcSquadGeometry.h">
+      <Filter>Gameplay\NPC\Squad</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Squad\NpcSquadSupportPlanner.h">
+      <Filter>Gameplay\NPC\Squad</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gameplay\AI\Lifecycle\NpcPlaySessionReset.h">
+      <Filter>Gameplay\NPC\Lifecycle</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\SceneCatalog.h">
+      <Filter>Editor\Scenes</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="Levels">
+      <UniqueIdentifier>{f91c8034-d46b-400d-aeeb-3010d61f995f}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="levels\CombatTrainingGround.json">
+      <Filter>Levels</Filter>
+    </None>
+    <None Include="levels\CTG.json">
+      <Filter>Levels</Filter>
+    </None>
+    <None Include="levels\f.json">
+      <Filter>Levels</Filter>
+    </None>
+    <None Include="levels\Foyege_Arena_Compact_2v2.json">
+      <Filter>Levels</Filter>
+    </None>
+    <None Include="levels\Level.json">
+      <Filter>Levels</Filter>
+    </None>
+    <None Include="levels\LEVEL1.json">
+      <Filter>Levels</Filter>
+    </None>
+    <None Include="levels\scene.json">
+      <Filter>Levels</Filter>
+    </None>
+    <None Include="levels\scenes.json">
+      <Filter>Levels</Filter>
+    </None>
+    <None Include="levels\scenes1.json">
+      <Filter>Levels</Filter>
+    </None>
   </ItemGroup>
 </Project>

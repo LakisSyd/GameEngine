@@ -1,6 +1,9 @@
-#pragma once
+﻿#pragma once
+
+// Связывает операции инвентаря с подбором и размещением оружия в игровом мире.
 
 #include <algorithm>
+#include <functional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -13,6 +16,7 @@
 
 #include "Gameplay/Interaction/EventSystem.h"
 #include "InventorySystem.h"
+#include "ItemSpawn.h"
 
 // Authoring component for a world weapon. WeaponComponent describes how the
 // rifle fires; this component describes how it enters and leaves an inventory.
@@ -42,7 +46,8 @@ public:
         Entity player,
         const EventQueue& events,
         float deltaTime,
-        bool processInteractions = true)
+        bool processInteractions = true,
+        const std::function<void(Entity)>& removePickup = {})
     {
         m_feedback.remainingSeconds = (std::max)(
             0.0f, m_feedback.remainingSeconds - (std::max)(0.0f, deltaTime));
@@ -59,6 +64,27 @@ public:
             const auto* interaction = std::get_if<InteractionEvent>(&gameEvent);
             if (!interaction || interaction->interactor != player)
                 continue;
+
+            if (auto* item = registry.GetComponent<ItemPickupComponent>(interaction->target))
+            {
+                const auto target = interaction->target;
+                if (!registry.HasComponent<ActiveComponent>(target)) continue;
+                const auto* instance = registry.Context<ItemRegistry>().Get(item->itemID);
+                const auto* def = instance ? registry.Context<EquipmentRegistry>().Get(instance->definitionID) : nullptr;
+                // HoldItem only consumes the ID after checking both the item and the hands.
+                if (!def || !InventorySystem::HoldItem(registry, player, item->itemID, HandGrip::Both,
+                    !def->storageCapacity && def->slot != EquipmentSlot::Backpack))
+                {
+                    SetFeedback(false, "Cannot pick up item. Check hands and inventory.");
+                    continue;
+                }
+                registry.RemoveComponent<ItemPickupComponent>(target);
+                if (removePickup) removePickup(target);
+                else registry.DestroyEntity(target);
+                m_inventoryChanged = true;
+                SetFeedback(true, "Item in hands");
+                continue;
+            }
 
             auto* pickup =
                 registry.GetComponent<WeaponPickupComponent>(interaction->target);
@@ -85,7 +111,8 @@ public:
 
             SetFeedback(
                 true,
-                "Rifle stored in slot " + std::to_string(operation.slot + 1));
+                operation.slot == InventoryComponent::InvalidSlot ? "Weapon stored in inventory" :
+                "Weapon linked to key " + std::to_string(operation.slot + 1));
             m_inventoryChanged = true;
         }
     }
@@ -101,11 +128,12 @@ public:
         {
             SetFeedback(
                 true,
-                result.item != INVALID_ENTITY
+                (result.item != INVALID_ENTITY || result.itemID != INVALID_ITEM_ID)
                     ? "Equipped slot " + std::to_string(slot + 1)
                     : "Slot " + std::to_string(slot + 1) + " is empty");
             m_inventoryChanged = true;
         }
+        else SetFeedback(false, StatusMessage(result.status));
         return result;
     }
 
@@ -113,10 +141,11 @@ public:
         ECSRegistry& registry,
         Entity player,
         const DirectX::XMFLOAT3& position,
-        const DirectX::XMFLOAT3& forward)
+        const DirectX::XMFLOAT3& forward, Entity specific = INVALID_ENTITY)
     {
-        const InventoryOperation result =
-            InventorySystem::DropActive(registry, player);
+        const InventoryOperation result = specific == INVALID_ENTITY
+            ? InventorySystem::DropActive(registry, player)
+            : InventorySystem::DropItem(registry, player, specific);
         if (!result)
         {
             SetFeedback(false, StatusMessage(result.status));
@@ -175,9 +204,15 @@ public:
         }
 
         registry.AddComponent<ActiveComponent>(result.item, ActiveComponent{});
-        SetFeedback(true, "Dropped rifle from slot " + std::to_string(result.slot + 1));
+        SetFeedback(true, "Weapon dropped");
         m_inventoryChanged = true;
         return result;
+    }
+
+    void ReportItemDrop(const InventoryOperation& result)
+    {
+        SetFeedback(bool(result), result ? "Item dropped" : "Cannot drop item");
+        if (result) m_inventoryChanged = true;
     }
 
     const InventoryFeedback& GetFeedback() const { return m_feedback; }
@@ -205,6 +240,7 @@ private:
     {
         switch (status)
         {
+        case InventoryStatus::HandsBusy: return "Release the held item first";
         case InventoryStatus::InventoryFull: return "Inventory is full";
         case InventoryStatus::EmptySlot: return "Selected slot is empty";
         case InventoryStatus::OwnedByAnotherEntity: return "Item belongs to another crew member";

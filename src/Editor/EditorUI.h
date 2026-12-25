@@ -2,6 +2,8 @@
 #include <imgui.h>
 #include <string>
 #include <array>
+#include <vector>
+#include "SceneCatalog.h"
 #include "SceneManager.h"
 #include "GameSettings.h"
 #include "FileSystem.h"
@@ -195,6 +197,8 @@ private:
     int          m_animationStudioControllerView = 0; // 0: world character, 1: first-person arms.
     int          m_animationStudioKeyLayer = 0; // 0: base clip, 1: upper-body clip.
     bool         m_animationStudioFullRuntimePreview = true;
+    bool         m_previewSourceOnly = false;
+    bool         m_previewSkeleton = false;
     bool         m_animationStudioControllersActive = false;
     bool         m_animationStudioSnapEnabled = false;
     float        m_animationStudioPositionSnap = 0.01f;
@@ -247,8 +251,9 @@ private:
 
     bool useSeparateCollisionMesh = false;
 
-    char  m_savePathBuf[256] = "scene.json";
-    char  m_loadPathBuf[256] = "scene.json";
+    char  m_savePathBuf[256] = "levels/scene.json";
+    char  m_sceneSearch[128] = {};
+    std::vector<SceneCatalog::Entry> m_availableScenes;
 
     bool  m_openSaveDialog = false;
     bool  m_openLoadDialog = false;
@@ -322,6 +327,8 @@ private:
     void RenderDetailsPanel(SceneManager& sceneManager);
     void RenderEditorToolbar(SceneManager& sceneManager);
     void RenderQuickCreateMenu(SceneManager& sceneManager);
+    bool m_showItemSpawner = false;
+    void RenderItemSpawner(SceneManager& sceneManager);
     void RenderDeleteConfirmation(SceneManager& sceneManager);
     void RenderEntityIdentity(SceneManager& sceneManager, Entity entity);
     void HandleEditorShortcuts(SceneManager& sceneManager);

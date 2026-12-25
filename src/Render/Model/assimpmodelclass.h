@@ -1,5 +1,6 @@
 #pragma once
 #include <d3d11.h>
+#include <wrl/client.h>
 #include <DirectXMath.h>
 #include <vector>
 #include <string>
@@ -8,14 +9,17 @@
 #include <assimp/postprocess.h>
 #include "TextureClass.h"
 #include <unordered_map>
+#include <memory>
 #include <algorithm>
 #include "AnimationComponent.h"
+#include "Animation/AnimationProfile.h"
 
 
 
 class TextureShaderClass;
 class PBRShaderClass;
 
+#include <memory>
 using namespace DirectX;
 using namespace std;
 
@@ -37,6 +41,19 @@ public:
         bool  isTransparent = false;
         bool  isGlass = false;   // < НОВОЕ: стекло из GLB
         float opacity = 1.0f;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> morphDeltas;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> morphConstants;
+        std::vector<std::pair<std::string, float>> morphTargets;
+        UINT morphVertexCount = 0;
+        // Optional per-clip garment skin. All variants share indices and morphs.
+        std::unordered_map<std::string, Microsoft::WRL::ComPtr<ID3D11Buffer>> garmentSkins;
+        bool garment = false;
+        std::string garmentName;
+        size_t garmentSlot=SIZE_MAX;
+
+        uint32_t garmentIndex = UINT32_MAX;
+        // Keep only the external scene with its morph tracks, not another animation component.
+        std::shared_ptr<Assimp::Importer> garmentSource;
     };
 
     struct VertexType
@@ -170,6 +187,10 @@ public:
 
     void UpdateAnimation(AnimationComponent& animComp, float deltaTime);
     void SetBoneMatricesFromComponent(ID3D11DeviceContext* context, const AnimationComponent& animComp);
+    float ForwardReachWeight(const AnimationComponent& pose) const;
+    void BindShapeKeys(ID3D11DeviceContext* context, const MeshPart* part,
+                       const AnimationComponent* pose) const;
+    std::vector<std::pair<std::string, std::string>> PreviewBoneLinks() const;
     bool TryGetBoneModelTransform(
         const AnimationComponent& animComp,
         const std::string& boneName,
@@ -203,6 +224,7 @@ public:
         float duration;
         float ticksPerSecond;
         std::vector<BoneAnimationChannel> channels;
+        float sampleStep = 0.0f; // seconds between consecutive baked samples
     };
     struct BoneInfo {
         std::string name;
@@ -220,13 +242,21 @@ public:
         const std::string& upperRoot = "", bool inUpperBody = false,
         const std::vector<AnimationPoseKey>* poseKeys = nullptr,
         const std::vector<AnimationFistKey>* fistKeys = nullptr,
-        int poseVariant = -1) const;
+        int poseVariant = -1,
+        AnimationProfile::Sample* profile = nullptr, MotionBlend* motion = nullptr,
+        bool torso = false) const;
 
     void ComputeBoneMatrices(int animIndex, float animTime, std::vector<XMFLOAT4X4>& outMatrices) const;
 
     void PrintModelDebugInfo();
 
     void DebugAnimationBinding(const AnimationClip& anim);
+
+    bool HasGarments() const { return !m_garmentIndices.empty(); }
+    uint32_t GetGarmentIndex(const std::string& name) const;
+   
+    
+
 
     const AnimationClip* GetAnimation(int index) const {
         if (index < 0 || index >= (int)m_animations.size()) return nullptr;
@@ -296,6 +326,14 @@ private:
 
     TextureClass* m_Texture;
     int                   m_totalIndexCount;
+public:
+    bool fabricEnabled=false;
+    std::vector<FabricSettings> fabrics, importedFabrics;
+    bool SaveFabric() const;
+    bool LoadFabric();
+private:
+    std::string fabricFile;
+    int m_shirtBones[6]{-1,-1,-1,-1,-1,-1};
     std::vector<MeshPart> m_meshParts;
 
     // CPU-копия геометрии нужна для моделей, созданных из одного aiMesh.
@@ -317,4 +355,6 @@ private:
     // Владелец для любых TextureClass, созданных из встроенных изображений.
     // Они живут пока не вызовем Shutdown() и тем самым держат SRV валидными.
     bool m_isEmbeddedFormat = false;  // true только для .glb / .gltf
+
+	std::unordered_map<std::string, uint32_t> m_garmentIndices; // ключ: имя одежды, значение: индекс в m_meshParts
 };

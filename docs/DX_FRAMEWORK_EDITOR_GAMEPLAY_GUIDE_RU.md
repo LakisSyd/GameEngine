@@ -1183,7 +1183,7 @@ Box collider является авторским приближением и н�
 | Три слота инвентаря | `src/Gameplay/Inventory/InventoryComponent.h` |
 | Операции inventory/equipment | `src/Gameplay/Inventory/InventorySystem.h` |
 | Подбор и выбрасывание оружия | `src/Gameplay/Inventory/WeaponPickupSystem.h` |
-| Автономное распределение работ | `src/Gameplay/AI/CrewTaskCoordinator.h` |
+| Автономное распределение работ | `src/Gameplay/AI/Crew/CrewTaskCoordinator.h` |
 | Визуальный HUD | `src/Gameplay/UI/GameHud.h` |
 | Игровые часы | `GameTimer.h` |
 | Интеграция update/render и клавиш | `src/Core/ApplicationClass.cpp`, `src/Core/ApplicationClass.h` |

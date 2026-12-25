@@ -12,6 +12,7 @@ using namespace DirectX;
 class MaterialClass
 {
 public:
+    bool fallbackTextures = false; // Scene defaults never override embedded GLB maps.
     MaterialClass();
     ~MaterialClass();
 

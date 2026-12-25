@@ -61,6 +61,9 @@ struct WorldSettings
     float fogStart = 20.0f;
     float fogEnd = 100.0f;
 
+    // Тени можно выключить целиком для тяжёлых тестовых сцен. Shadow map при
+    // этом очищается, но объекты в неё не рисуются, поэтому освещение остаётся.
+    bool shadowsEnabled = false;
     float shadowDistance = 100.0f;
 
     bool skyboxReloadPending = false;
@@ -71,6 +74,7 @@ struct WorldSettings
 #define NUM_LIGHTS 4
 #endif
 
+struct EquipmentDefinition;
 class SceneManager
 {
 public:
@@ -157,7 +161,7 @@ public:
     bool SaveScene(const std::string& filename);
     bool LoadScene(const std::string& filename,
         ID3D11Device* device, ID3D11DeviceContext* deviceContext);
-    static constexpr const char* CombatArenaFilename = "CombatTrainingGround.json";
+    static constexpr const char* CombatArenaFilename = "levels/CombatTrainingGround.json";
     enum class ArenaCharacter { Iridian, Sirius, Player };
     bool IsCombatArenaLoaded() const { return m_combatArenaLoaded; }
     Entity SpawnArenaCharacter(ArenaCharacter kind, ID3D11Device* device,
@@ -226,6 +230,15 @@ public:
 
     void SetLightModel(AssimpModelClass* model) { m_lightModel = model; }        // ? РќРћР’РћР•
     AssimpModelClass* GetLightModel() const { return m_lightModel; }
+    // Borrowed from D3DClass. Scene changes keep the same graphics device.
+    void SetGraphicsDevice(ID3D11Device* device, ID3D11DeviceContext* context)
+    {
+        m_device = device;
+        m_deviceContext = context;
+    }
+    AssimpModelClass* GetOrCreateModel(const std::string& path);
+    Entity SpawnItemPickup(const EquipmentDefinition& def, const XMFLOAT3& position,
+        const XMFLOAT3& velocity = {0.f, 0.f, 0.f});
     void SetAssetLoadSystem(AssetLoadSystem* system) { m_assetLoadSystem = system; }
     AssetLoadSystem* GetAssetLoadSystem() const { return m_assetLoadSystem; }
 
@@ -334,6 +347,8 @@ public:
 
 
 private:
+    ID3D11Device* m_device = nullptr;
+    ID3D11DeviceContext* m_deviceContext = nullptr;
 
     bool ShouldRenderInWorldPass(Entity entity);
     void ReleasePhysicsRuntime() noexcept;

@@ -12,6 +12,15 @@
 
 class ECSRegistry {
 public:
+    // One instance per world. Resetting the ECS also releases its shared services.
+    template<class T>
+    T& Context()
+    {
+        auto& value = m_context[typeid(T)];
+        if (!value) value = std::make_shared<T>();
+        return *static_cast<T*>(value.get());
+    }
+
     Entity CreateEntity()
     {
         if (nextEntity == INVALID_ENTITY)
@@ -92,6 +101,7 @@ public:
     }
     
 private:
+    std::unordered_map<std::type_index, std::shared_ptr<void>> m_context;
     Entity nextEntity = 0;
     std::unordered_set<Entity> m_liveEntities;
     std::unordered_map<std::type_index, std::unique_ptr<IComponentPool>> m_pools;

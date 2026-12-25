@@ -1,4 +1,6 @@
 #include "applicationclass.h"
+#include "ItemDropSystem.h"
+#include "Gameplay/Inventory/HeldPropSystem.h"
 #include <algorithm>
 #include <cctype>
 #include <array>
@@ -16,6 +18,7 @@
 #include "JointConnectionSystem.h"
 #include "SubmarineSystem.h"
 #include "PhysicsWorld.h"
+#include "Physics/CharacterRagdoll.h"
 #include "Renderer.h"
 #include "SkyShaderClass.h"
 #include <stb_image.h>
@@ -23,25 +26,22 @@
 #include "CharacterMovementSystem.h"
 #include "CharacterControllerSystem.h"
 #include "AnimationController.h"
-#include "CharacterFacingSystem.h"
 #include "../Render/Grass/GrassRenderer.h"
 #include "WorldAreaComponent.h"
 #include "DWriteTextSystem.h"
 #include "../ECS/System/MeshCuttingTest.h"
 #include "Gameplay/Combat/WeaponSystem.h"
-#include "Gameplay/Combat/NpcRangedCombatSystem.h"
 #include "Gameplay/Combat/PlayerPunchSystem.h"
 #include "Animation/WeaponIKSystem.h"
 #include "Gameplay/Player/FirstPersonViewSystem.h"
-#include "../../StateSystem.h"
-#include "Gameplay/AI/NpcNavMeshSystem.h"
-#include "Gameplay/AI/NpcSimulationStudio.h"
-#include "Gameplay/AI/NpcBattleDiagnostics.h"
+#include "Gameplay/AI/NpcLogicFlow.h"
+#include "Gameplay/Medical/MedicalTreatment.h"
+#include "Gameplay/AI/Navigation/NpcNavMeshSystem.h"
+#include "Gameplay/AI/Debug/NpcSimulationStudio.h"
+#include "Gameplay/AI/Debug/NpcBattleDiagnostics.h"
 #include "CharacterBodyDebug.h"
-#include "Gameplay/AI/NpcCombatModuleSystem.h"
-#include "Gameplay/AI/NpcCombatDebugCommandSystem.h"
-#include "Gameplay/AI/NpcSquadCombatSystem.h"
-#include "../../NpcCoverSystem.h"
+#include "Gameplay/AI/Debug/NpcCombatDebugCommandSystem.h"
+#include "Gameplay/AI/Lifecycle/NpcPlaySessionReset.h"
 
 // ============================================================================
 // Конструктор — все поля инициализируются в заголовке (= nullptr / = 0)
@@ -280,6 +280,7 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd,
 
     m_sceneManager.SetLightModel(m_lightSphereModel);
     m_sceneManager.SetFallbackModel(m_lightSphereModel);
+    m_sceneManager.SetGraphicsDevice(m_direct3D->GetDevice(), m_direct3D->GetDeviceContext());
     m_sceneManager.SetAssetLoadSystem(&m_assetLoadSystem);
   
 
@@ -462,6 +463,7 @@ bool ApplicationClass::Initialize(int screenWidth, int screenHeight, HWND hwnd,
             "assets/texture/stone.tga"))
         {
             m_defaultMaterial->SetMainTexture(m_defaultTexture);
+            m_defaultMaterial->fallbackTextures = true;
         }
         else
         {
@@ -596,7 +598,8 @@ m_renderer = new Renderer(
     initializationGuard.committed = true;
     if (m_battleOptions)
         return true;
-    m_weaponQA = std::wcsstr(GetCommandLineW(), L"--weapon-qa") != nullptr;
+    m_weaponQA = std::wcsstr(GetCommandLineW(), L"--weapon-qa") != nullptr ||
+        std::wcsstr(GetCommandLineW(), L"--pose-review") != nullptr;
     m_weaponDemo = m_weaponQA || std::wcsstr(GetCommandLineW(), L"--weapon-demo") != nullptr;
     const bool combatArena =
         std::wcsstr(GetCommandLineW(), L"--combat-arena") != nullptr;
@@ -604,7 +607,7 @@ m_renderer = new Renderer(
     {
         // Удобный воспроизводимый вход для проверки тактики и CI-прогона.
         const char* demoScene = combatArena ? SceneManager::CombatArenaFilename
-            : fs::exists("Weapon_IK_Demo.json") ? "Weapon_IK_Demo.json" : "scene.json";
+            : fs::exists("Weapon_IK_Demo.json") ? "Weapon_IK_Demo.json" : "levels/scene.json";
         if (!m_sceneManager.LoadScene(demoScene, m_direct3D->GetDevice(), m_direct3D->GetDeviceContext()))
             return false;
         m_cameraController.SetPlayViewMode(CameraController::PlayViewMode::ThirdPerson);
@@ -657,6 +660,7 @@ void ApplicationClass::Shutdown()
     // ECS owns Bullet actions, constraints, bodies and shapes. Release them in
     // dependency order while the world is still alive, then destroy the world.
     m_sceneManager.Clear();
+    m_sceneManager.SetGraphicsDevice(nullptr, nullptr);
     PhysicsWorld::Get().Shutdown();
 
     if (m_lightSphereModel)
@@ -868,7 +872,9 @@ void ApplicationClass::SetupTestRifleVisuals()
     // A preset belongs to the weapon entity. Load it on first equip, then
     // keep live Play-mode edits when visuals are rebuilt or slots change.
     const bool firstLoad = m_loadedWeaponProfiles.insert(weaponEntity).second;
-    if (firstLoad && !weapon->gripProfileName.empty())
+    FoyeGrip::Profile sourceGrip;
+    const bool fromBlender = firstLoad && FoyeGrip::Load(weapon->visualModelPath,sourceGrip,weapon);
+    if (firstLoad && !fromBlender && !weapon->gripProfileName.empty())
         m_sceneManager.LoadWeaponProfile(*weapon);
     else if (m_activeWeaponView != weaponEntity)
     {
@@ -887,6 +893,7 @@ void ApplicationClass::SetupTestRifleVisuals()
             }
         }
     }
+    if (firstLoad && !fromBlender && weapon->gripProfileName.empty()) FoyeGrip::ApplyWeapon(m_sceneManager,*weapon);
     m_activeWeaponView = weaponEntity;
 
     if (auto* animation = registry.GetComponent<AnimationComponent>(player))
@@ -1028,8 +1035,11 @@ void ApplicationClass::UpdateNpcWeaponVisuals()
         if (!weapon) continue;
         // Как у игрока: профиль читается только при первой экипировке,
         // последующие кадры не затирают ручные изменения Animation Studio.
-        if (m_loadedWeaponProfiles.insert(equipped).second && !weapon->gripProfileName.empty())
-            m_sceneManager.LoadWeaponProfile(*weapon);
+        if (m_loadedWeaponProfiles.insert(equipped).second)
+        {
+            if (!weapon->gripProfileName.empty()) m_sceneManager.LoadWeaponProfile(*weapon);
+            FoyeGrip::ApplyWeapon(m_sceneManager,*weapon);
+        }
         if (!weapon->showWorldVisual || weapon->visualModelPath.empty()) continue;
         Entity visual = visuals.count(npc) ? visuals.at(npc) : INVALID_ENTITY;
         if (visual == INVALID_ENTITY)
@@ -1061,6 +1071,24 @@ void ApplicationClass::UpdateNpcWeaponVisuals()
 bool ApplicationClass::Frame(float dt)
 {
     if (m_battleOptions) dt = BeginBattleQaTick();
+    auto battleStageStart = std::chrono::steady_clock::now();
+    const auto finishBattleStage = [&](double& total, double& current)
+    {
+        if (!m_battleOptions) return;
+        const auto now = std::chrono::steady_clock::now();
+        current = std::chrono::duration<double, std::milli>(
+            now - battleStageStart).count();
+        total += current;
+        battleStageStart = now;
+    };
+    const auto measureBattleCall = [&](double& current, auto&& call)
+    {
+        if (!m_battleOptions) { call(); return; }
+        const auto start = std::chrono::steady_clock::now();
+        call();
+        current += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+    };
     if (m_weaponDemo) UpdateWeaponQAInput();
     if (m_weaponQA) dt = 1.0f / 60.0f;
     // DebugHud uses unscaled frame time, so a temporary message also disappears
@@ -1123,6 +1151,11 @@ bool ApplicationClass::Frame(float dt)
     {
         if (m_gameplayController.EnterPlayMode(m_sceneManager.GetECSRegistry()))
         {
+            // Интерактивный F5 начинает новый бой из текущих позиций редактора.
+            // Battle QA заранее задаёт наблюдение и seed, поэтому его состояние
+            // здесь сохраняем ради воспроизводимых сценарных проверок.
+            if (!m_battleOptions)
+                NpcPlaySessionReset::Run(m_sceneManager.GetECSRegistry());
             m_engineMode = EngineMode::Play;
             timer.Reset();
             m_worldEventLog.Clear();
@@ -1174,10 +1207,12 @@ bool ApplicationClass::Frame(float dt)
                         btVector3(0.0f, 0.0f, 0.0f), btScalar(0.0f));
                 }
             });
+        RagdollSystem::Update(registry, false);
         m_editorUI.CloseSocketStudio(m_sceneManager);
         NpcCombatDebugCommandSystem::ClearAll(
             m_sceneManager.GetECSRegistry());
         NpcSimulationStudio::ClearHistory();
+        FoyeGrip::Sync(m_sceneManager,false);
         RemoveTestRifleVisuals();
         m_triggerZoneSystem.Reset();
         m_interactionSystem.CloseOpenedEntity();
@@ -1212,8 +1247,10 @@ bool ApplicationClass::Frame(float dt)
         m_cameraController.ReleaseMouseCapture();
         wasLogicStudio = logicStudio;
     }
+    const bool playerFallen = m_sceneManager.GetECSRegistry().HasComponent<FallenCharacter>(
+        m_gameplayController.GetPlayerEntity());
     const bool observerFreeFly = isPlayMode &&
-        (logicStudio || m_gameplayController.GetPlayerEntity() == INVALID_ENTITY);
+        (logicStudio || playerFallen || m_gameplayController.GetPlayerEntity() == INVALID_ENTITY);
     if (observerFreeFly)
     {
         // Studio windows may close another preview mode during their render.
@@ -1265,14 +1302,79 @@ bool ApplicationClass::Frame(float dt)
     }
     m_wasF2Down = f2Down;
 
-    const bool playerControlAvailable = isPlayMode && !logicStudio &&
+    const bool playerControlAvailable = isPlayMode && !logicStudio && !playerFallen &&
         !m_cameraController.IsSocketStudioFreeFly();
-    const bool locomotionEnabled = playerControlAvailable &&
+    auto& inventoryPanel = m_gameHud.inventoryPanel;
+    auto& inventoryRegistry = m_sceneManager.GetECSRegistry();
+    const Entity inventoryPlayer = m_gameplayController.GetPlayerEntity();
+    const bool inventoryKey = m_input && m_input->IsKeyDown('I');
+    const bool canBrowse = playerControlAvailable && !observerFreeFly &&
+        !animationStudio && !m_playUiCursorActive && m_input &&
+        m_interactionSystem.GetOpenedEntity() == INVALID_ENTITY &&
+        GetForegroundWindow() == m_hwnd;
+    const bool wasBrowsing = inventoryPanel.open;
+    if (!canBrowse || (inventoryPanel.open && m_input->IsKeyDown(VK_ESCAPE)))
+        inventoryPanel.open = false;
+    else if (inventoryKey && !m_inventoryKeyDown)
+    {
+        if (inventoryPanel.open) inventoryPanel.open = false;
+        else if (const auto* pack = InventorySystem::EnsureInventory(inventoryRegistry, inventoryPlayer))
+        {
+            inventoryPanel.Show(*pack, inventoryRegistry.Context<ContainerRegistry>());
+            m_cameraController.ReleaseMouseCapture();
+        }
+    }
+    m_inventoryKeyDown = inventoryKey;
+    InventoryHud::Action inventoryAction{};
+    if (inventoryPanel.open)
+    {
+        // Use the ordinary pickup event. Never expose a pickup across a wall.
+        inventoryPanel.nearby.clear();
+        if (const auto* actor = inventoryRegistry.GetComponent<TransformComponent>(inventoryPlayer))
+        {
+            const auto* ctrl = inventoryRegistry.GetComponent<CharacterController>(inventoryPlayer);
+            auto origin = actor->position;
+            origin.y += 1.f;
+            for (auto& [id,interaction] : inventoryRegistry.GetComponents<InteractionComponent>())
+            {
+                if (!interaction.enabled || !inventoryRegistry.HasComponent<ActiveComponent>(id)) continue;
+                const auto* item = inventoryRegistry.GetComponent<ItemPickupComponent>(id);
+                const auto* gun = inventoryRegistry.GetComponent<WeaponPickupComponent>(id);
+                if (!item && (!gun || !gun->enabled)) continue;
+                const auto* tr = inventoryRegistry.GetComponent<TransformComponent>(id);
+                if (!tr) continue;
+                const auto& p = tr->position;
+                DirectX::XMFLOAT3 dir{p.x-origin.x,p.y-origin.y,p.z-origin.z};
+                const float distance = std::sqrt(dir.x*dir.x+dir.y*dir.y+dir.z*dir.z);
+                if (distance > (std::min)(interaction.maxDistance,3.f)) continue;
+                PhysicsRaycastHit hit;
+                if (PhysicsRaycast::CastRay(origin,dir,PhysicsWorld::Get().GetWorld(),distance,
+                    inventoryPlayer,ctrl?ctrl->ghostObj:nullptr,hit) && hit.entity!=id) continue;
+                InventoryCell cell;
+                if (item) cell.value=item->itemID;
+                else cell.value=id;
+                inventoryPanel.nearby.push_back({id,cell,distance});
+            }
+            std::sort(inventoryPanel.nearby.begin(),inventoryPanel.nearby.end(),
+                [](const auto& a,const auto& b){return a.distance==b.distance?a.entity<b.entity:a.distance<b.distance;});
+        }
+        inventoryAction = inventoryPanel.Update(inventoryRegistry, inventoryPlayer, m_hwnd,
+            float(m_screenWidth), float(m_screenHeight), m_input->IsLeftButtonDown(),
+            m_input->IsRightButtonDown(), {m_input->IsKeyDown('1'), m_input->IsKeyDown('2'),
+            m_input->IsKeyDown('3')}, !timer.IsPaused());
+    }
+    if (wasBrowsing && !inventoryPanel.open) m_inventoryReleasePending = true;
+    const bool inventoryCapturesInput = inventoryPanel.open || m_inventoryReleasePending;
+    if (!isPlayMode || (m_input && !m_input->IsLeftButtonDown() && !m_input->IsRightButtonDown() &&
+        !m_input->IsKeyDown('1') && !m_input->IsKeyDown('2') && !m_input->IsKeyDown('3') &&
+        !m_input->IsKeyDown(VK_ESCAPE) && !m_input->IsKeyDown('G')))
+        m_inventoryReleasePending = false;
+    const bool locomotionEnabled = playerControlAvailable && !inventoryCapturesInput &&
         (!m_playUiCursorActive || !m_editorUI.WantTextInput());
     m_gameplayInputSystem.Sample(
         m_input,
         isPlayMode,
-        playerControlAvailable && !m_playUiCursorActive,
+        playerControlAvailable && !m_playUiCursorActive && !inventoryCapturesInput,
         locomotionEnabled);
     const GameInputFrame& gameInput = m_gameplayInputSystem.GetFrame();
 
@@ -1281,13 +1383,13 @@ bool ApplicationClass::Frame(float dt)
             m_cameraController, timer);
 
   
-    m_jobSystem.ExecuteMainThreadJobs();
-
-    m_assetLoadSystem.Update(m_direct3D->GetDevice());
-    m_sceneManager.UpdateAsyncShipImport(
-        m_direct3D->GetDevice(),
-        m_direct3D->GetDeviceContext(),
-        4.0f);
+    measureBattleCall(m_battleCurrentTiming.assetJobsMs, [&] {
+        m_jobSystem.ExecuteMainThreadJobs();
+        m_assetLoadSystem.Update(m_direct3D->GetDevice());
+        m_sceneManager.UpdateAsyncShipImport(
+            m_direct3D->GetDevice(),
+            m_direct3D->GetDeviceContext(), 4.0f);
+    });
 
     if (m_physicsDebugRenderer)
     {
@@ -1427,13 +1529,49 @@ bool ApplicationClass::Frame(float dt)
         auto& registry = m_sceneManager.GetECSRegistry();
         const Entity player = m_gameplayController.GetPlayerEntity();
 
-        m_weaponPickupSystem.Update(
-            registry, player, m_events, dt, simulationRunning);
+        // Удержание B перевязывает того союзника, на которого смотрит игрок;
+        // без подходящей цели игрок перевязывает себя. Это общий код первой
+        // помощи: он не лечит локальные травмы и требует близкой дистанции.
+        if (simulationRunning && player != INVALID_ENTITY &&
+            gameInput.Down(GameAction::FirstAid))
+        {
+            const Entity hovered = m_interactionSystem.GetHoveredEntity();
+            const Entity patient = hovered != INVALID_ENTITY &&
+                NeedsFirstAid(registry, hovered) &&
+                IsTreatablePatient(registry, player, hovered) &&
+                MedicalTreatment::IsInReach(registry, player, hovered)
+                ? hovered : player;
+            MedicalTreatment::ApplyFirstAid(
+                registry, player, patient, simulationDeltaTime);
+        }
 
-        if (simulationRunning && !m_playUiCursorActive &&
+        if (simulationRunning && inventoryPanel.open && player == inventoryPlayer &&
+            inventoryAction.pickup != INVALID_ENTITY)
+            m_events.Emit(InteractionEvent{player,inventoryAction.pickup});
+        m_weaponPickupSystem.Update(
+            registry, player, m_events, dt, simulationRunning,
+            [this](Entity pickup) { m_sceneManager.RemoveObject(pickup); });
+
+        if (simulationRunning && inventoryPanel.open && player == inventoryPlayer)
+        {
+            if (inventoryAction.pickup != INVALID_ENTITY)
+                inventoryPanel.WorldResult(true,m_weaponPickupSystem.GetFeedback().success);
+            if (inventoryAction.dropHeld)
+            {
+                const auto result = ItemDropSystem::DropFromHands(m_sceneManager,player);
+                m_weaponPickupSystem.ReportItemDrop(result);
+                inventoryPanel.WorldResult(false,bool(result));
+            }
+            if (inventoryAction.drop != INVALID_ENTITY && m_camera)
+                m_weaponPickupSystem.DropActive(registry, player,
+                    m_camera->GetPosition(), m_camera->GetForward(), inventoryAction.drop);
+            if (m_weaponPickupSystem.ConsumeInventoryChanged() || inventoryAction.refresh)
+                SetupTestRifleVisuals();
+        }
+        if (simulationRunning && !m_playUiCursorActive && !inventoryCapturesInput &&
             player != INVALID_ENTITY &&
             m_gameplayInputSystem.UpdateInventory(
-                m_weaponPickupSystem, registry, player,
+                m_weaponPickupSystem, m_sceneManager, player,
                 m_camera.get()))
             SetupTestRifleVisuals();
 
@@ -1495,7 +1633,7 @@ bool ApplicationClass::Frame(float dt)
             registry.HasComponent<GeneratorComponent>(openedEntity) ||
             registry.HasComponent<OxygenGeneratorComponent>(openedEntity);
         m_cameraController.UpdateFollowLook(dt,
-            deviceUiOpen || m_playUiCursorActive || m_weaponQA);
+            deviceUiOpen || m_playUiCursorActive || inventoryCapturesInput || m_weaponQA);
     }
 
     // =====================================================
@@ -1513,72 +1651,16 @@ bool ApplicationClass::Frame(float dt)
 
 
 
-        // =====================================================================
-        // NPC AI PIPELINE — порядок вызовов является частью архитектуры.
-        // =====================================================================
-        // 1. Utility: решает, ЧТО делать автоматически (например, чинить дыру).
-        //    При активной debug-команде считает score только для отображения и
-        //    не имеет права перехватывать управление.
-        // Один общий шаг таймеров до любых попыток стрельбы игрока и NPC.
+        // Общий оружейный таймер нужен и игроку, и NPC. Весь ход решения NPC
+        // теперь читается последовательно в NpcLogicFlow.h.
         WeaponSystem::UpdateTimers(m_sceneManager.GetECSRegistry(), simulationDeltaTime);
-        // Инициируем и согласуем задачи до StateSystem. В этом же кадре
-        // исполнитель получит последнее назначение ремонта или боевой позиции.
-        m_npcUtilitySystem.Update(
-            m_sceneManager.GetECSRegistry(), simulationDeltaTime);
-
-        // 2. Координатор экипажа резервирует разные аварии за разными NPC.
-        //    Он работает после расчёта score, но до движения, поэтому весь
-        //    экипаж не сбегается к одной и той же пробоине.
-        CrewTaskCoordinator::Update(
-            m_sceneManager.GetECSRegistry(),
-            timer.GetTotalSeconds());
-
-        // Сначала применяем переходы модульной конфигурации. Например,
-        // выключение Peek очищает старые exposed/isPeeking до нового решения.
-        NpcCombatModuleSystem::Update(
-            m_sceneManager.GetECSRegistry(), simulationDeltaTime);
-
-        // 3. Восприятие боя: выбирает врага, проверяет FOV/raycast и обновляет
-        //    личную память последней увиденной позиции. Здесь пули ещё нет.
-        NpcCombatSystem::Update(
-            m_sceneManager.GetECSRegistry(),
-            simulationDeltaTime,
-            PhysicsWorld::Get().GetWorld(),
-            m_physicsDebugRenderer,
-            m_physicsDebugSettings);
-
-        // У отряда есть доступ только к уже состоявшимся личным наблюдениям.
-        // Индивидуальный запрос укрытий ниже получит роль в этом же тике.
-        NpcSquadCombatSystem::Update(m_sceneManager.GetECSRegistry(), simulationDeltaTime);
-
-        // 4. Индивидуальный слой укрытий работает независимо от наличия отряда.
-        // Он только выбирает точку; движение выполняется следующим StateSystem.
-        NpcCoverSystem::Update(
-            m_sceneManager.GetECSRegistry(),
-            simulationDeltaTime,
-            PhysicsWorld::Get().GetWorld());
-
-        // Combat Lab получает последний голос среди РЕШЕНИЙ, но не двигает
-        // capsule напрямую: принудительная команда всё равно проходит через
-        // StateSystem, NavMesh, CharacterController и WeaponSystem.
-        NpcCombatDebugCommandSystem::ProcessPending(
-            m_sceneManager.GetECSRegistry(),
-            PhysicsWorld::Get().GetWorld(),
-            timer.GetTotalSeconds());
-
-        // 5. StateSystem: исполняет ручную команду или решение Utility AI. Здесь
-        //    строится маршрут через комнаты/двери и заполняется CharacterMovement.
-		StateSystem::Update(
-            m_sceneManager.GetECSRegistry(), simulationDeltaTime, m_jobSystem);
-
-        // 6. Facing: разворачивает модель в сторону walkDirection, записанного AI.
-        CharacterFacingSystem::Update(
-            m_sceneManager.GetECSRegistry(), simulationDeltaTime);
-
-        // Короткий debug-уклон перекрывает только итоговый вектор движения
-        // этого кадра и затем обрабатывается обычным Bullet controller.
-        NpcCombatDebugCommandSystem::ApplyMovementOverrides(
-            m_sceneManager.GetECSRegistry(), simulationDeltaTime);
+        measureBattleCall(m_battleCurrentTiming.npcLogicMs, [&] {
+            NpcLogicFlow::UpdateBeforeController(
+                m_sceneManager.GetECSRegistry(), simulationDeltaTime,
+                timer.GetTotalSeconds(), m_npcUtilitySystem, m_jobSystem,
+                PhysicsWorld::Get().GetWorld(), m_physicsDebugRenderer,
+                m_physicsDebugSettings);
+        });
 
         // При прицеливании кулаком персонаж должен смотреть туда же, куда камера.
         // Иначе клип и IK работают на модели, повёрнутой боком после ходьбы.
@@ -1603,8 +1685,10 @@ bool ApplicationClass::Frame(float dt)
                 transform->rotation.y = DirectX::XMConvertToRadians(m_cameraController.GetFollowYaw()) + DirectX::XM_PI;
 
         // 7. Controller: применяет желаемое движение к Bullet capsule с коллизиями.
-        CharacterControllerSystem::Update(
-            m_sceneManager.GetECSRegistry(), simulationDeltaTime);
+        measureBattleCall(m_battleCurrentTiming.controllerMs, [&] {
+            CharacterControllerSystem::Update(
+                m_sceneManager.GetECSRegistry(), simulationDeltaTime);
+        });
 
         // 8. Animation: читает итоговые isMoving/isRunning/locomotionState и
         //    выбирает Idle, Walk или Run. Поэтому AI не запускает клипы напрямую.
@@ -1612,8 +1696,13 @@ bool ApplicationClass::Frame(float dt)
             m_sceneManager.GetECSRegistry(), aimingPlayer, gameInput,
             m_camera.get(), PhysicsWorld::Get().GetWorld(),
             m_damageSystem, simulationDeltaTime);
-        AnimationController::Update(
-            m_sceneManager.GetECSRegistry(), simulationDeltaTime);
+        FoyeGrip::Sync(m_sceneManager,true);
+        if (auto* prop = aimRegistry.GetComponent<CarryPose>(aimingPlayer))
+            prop->raised = gameInput.Down(GameAction::Aim);
+        measureBattleCall(m_battleCurrentTiming.animationControllerMs, [&] {
+            AnimationController::Update(
+                m_sceneManager.GetECSRegistry(), simulationDeltaTime);
+        });
         m_damageSystem.Update(
             m_sceneManager.GetECSRegistry(), m_particleSystem,
             m_worldEventLog, timer.GetTotalSeconds(), simulationDeltaTime);
@@ -1638,12 +1727,16 @@ bool ApplicationClass::Frame(float dt)
     // =====================================================
     // 4. World systems / physics
     // =====================================================
+    finishBattleStage(m_battleBeforePhysicsMs,
+        m_battleCurrentTiming.beforePhysicsMs);
     SyncCompartmentPositions();
     // Authoring mode must be stable: rigid bodies, flooding and pressure are
     // previewed only during Play. Water UV animation is visual-only and may
     // continue so the editor viewport does not look frozen.
     UpdatePhysics(isPlayMode ? simulationDeltaTime : 0.0f);
     UpdateWaterAnimation(isPlayMode ? simulationDeltaTime : dt);
+    finishBattleStage(m_battlePhysicsMs,
+        m_battleCurrentTiming.physicsMs);
 
     if (isPlayMode)
     {
@@ -1699,13 +1792,81 @@ bool ApplicationClass::Frame(float dt)
     }
     // Scene systems can still refresh derived zero-delta state in the editor,
     // but must not consume fuel, move actors or change vitals there.
+    if (m_weaponQA && std::wcsstr(GetCommandLineW(), L"--pose-review"))
+    {
+        auto& world = m_sceneManager.GetECSRegistry();
+        const auto actor = m_gameplayController.GetPlayerEntity();
+        auto* anim = world.GetComponent<AnimationComponent>(actor);
+        const auto* mesh = world.GetComponent<MeshRendererComponent>(actor);
+        if (anim && mesh && mesh->model)
+        {
+            constexpr const char* lower[] = {"Kevin_Aim_Rifle","Kevin_Walk_R_I",
+                "Kevin_Limp_R","Kevin_Rifle_Run","Kevin_Idle_Gun_R_SoftSway",
+                "Kevin_Limp_R","Kevin_Walk","Kevin_Limp_R",
+                "Kevin_Crouch_Rifle_Idle","Kevin_Crouch_Rifle_To_Stand","Kevin_Walk","Kevin_Run"};
+            constexpr const char* top[] = {"","","Kevin_Walk_R_I","","",
+                "Kevin_Aim_Rifle","Kevin_Aim_Rifle","Kevin_Idle_Gun_R_SoftSway",
+                "", "", "Kevin_Walk_R_I", "Kevin_Rifle_Run"};
+            const int tick = m_weaponQAFrame % 24;
+            const int slot = (m_weaponQAFrame / 24) % 12;
+            const float phase = static_cast<float>(tick) / 24;
+            int baseIndex = mesh->model->FindAnimationIndexByName(lower[slot]);
+            int upperIndex = *top[slot] ? mesh->model->FindAnimationIndexByName(top[slot]) : -1;
+            // Exercise the real bindings, including empty legacy scene slots.
+            if (slot == 1 || slot == 3 || slot == 4)
+            {
+                auto* motion = world.GetComponent<CharacterMovement>(actor);
+                auto* playerData = world.GetComponent<PlayerComponent>(actor);
+                if (motion && playerData)
+                {
+                    anim->socketPreviewEnabled = false;
+                    motion->locomotionState = slot == 3 ? PlayerLocomotionState::Run :
+                        slot == 1 ? PlayerLocomotionState::Walk : PlayerLocomotionState::Idle;
+                    motion->isMoving = slot != 4;
+                    playerData->aimMode = PlayerComponent::AimMode::Hip;
+                    AnimationController::Update(world, 0.0f, actor);
+                    baseIndex = anim->animationIndex;
+                    upperIndex = anim->upperBodyAnimationIndex;
+                }
+            }
+            anim->socketPreviewEnabled = true;
+            anim->socketPreviewPlaying = false;
+            anim->socketPreviewClip = baseIndex;
+            anim->socketPreviewUpperClip = upperIndex;
+            anim->socketPreviewBlendEnabled = anim->socketPreviewUpperClip >= 0;
+            const auto time = [&](int id) {
+                const auto* clip = mesh->model->GetAnimation(id);
+                return clip ? phase * AnimationController::GetClipDurationSeconds(*clip) : 0.0f;
+            };
+            anim->socketPreviewTime = time(anim->socketPreviewClip);
+            anim->socketPreviewUpperTime = time(anim->socketPreviewUpperClip);
+            anim->isPlaying = true;
+            if (m_weaponQAFrame <= 2)
+                world.ForEach<NPCComponent>([&](Entity npc, NPCComponent&) {
+                    if (npc != actor && world.HasComponent<ActiveComponent>(npc))
+                        world.RemoveComponent<ActiveComponent>(npc);
+                });
+            const bool fp = m_weaponQAFrame >= 288;
+            m_cameraController.SetPlayViewMode(fp ? CameraController::PlayViewMode::FirstPerson :
+                CameraController::PlayViewMode::ThirdPerson);
+            m_cameraController.SetSocketStudioEnabled(!fp);
+            m_cameraController.SetSocketStudioYaw(tick < 8 ? 115.f : tick < 16 ? 165.f : -105.f);
+            m_cameraController.SetSocketStudioDistance(3.0f);
+            if (auto* tr = world.GetComponent<TransformComponent>(actor))
+                m_cameraController.UpdateFollow(tr);
+        }
+    }
     UpdateNpcWeaponVisuals();
     m_sceneManager.UpdateAll(
         isPlayMode ? simulationDeltaTime : 0.0f,
         m_gameplayController.GetPlayerEntity(),
         m_camera.get(), PhysicsWorld::Get().GetWorld(),
         animationStudioTarget, animationStudio ? dt : 0.0f);
+    if (isPlayMode)
+        RagdollSystem::Update(m_sceneManager.GetECSRegistry(), true);
     m_sceneManager.UpdateLights();
+    finishBattleStage(m_battleSceneMs,
+        m_battleCurrentTiming.sceneMs);
 
     m_camera->Render();
     m_camera->GetViewMatrix(m_viewMatrix);
@@ -1840,17 +2001,22 @@ bool ApplicationClass::Frame(float dt)
             m_jobSystem,
             m_physicsDebugRenderer, m_physicsDebugSettings,
             weaponShotRayValid ? &weaponShotRay : nullptr);
-        // Огневой шаг читает движение и оружейную позу после их обновления.
-        // Поставленный здесь урон попадёт в следующую обработку очереди.
-        NpcRangedCombatSystem::Update(m_sceneManager.GetECSRegistry(),
-            PhysicsWorld::Get().GetWorld(), m_damageSystem, m_direct3D->GetDevice(),
-            m_jobSystem, m_physicsDebugRenderer, m_physicsDebugSettings);
+        // Вторая часть NPC-кадра находится в том же NpcLogicFlow.h: только
+        // после позы и физики можно проверить настоящее дуло и выпустить пулю.
+        NpcLogicFlow::FireAfterPose(m_sceneManager.GetECSRegistry(),
+            PhysicsWorld::Get().GetWorld(), m_damageSystem,
+            m_direct3D->GetDevice(), m_jobSystem, m_physicsDebugRenderer,
+            m_physicsDebugSettings);
     }
 
     // Batch mode exercised the same decisions, Bullet, pose and shot systems.
     // Keep model resources on D3D11 but skip all scene rendering and Present.
     if (m_battleOptions)
+    {
+        finishBattleStage(m_battleAfterSceneMs,
+            m_battleCurrentTiming.afterSceneMs);
         return simulationRunning && FinishBattleQaTick();
+    }
 
     // =====================================================
     // 6. Debug visualizer
@@ -2351,7 +2517,7 @@ bool ApplicationClass::Frame(float dt)
     if (m_weaponQA) CaptureWeaponQAFrame();
     m_direct3D->EndScene();
     if (m_weaponDemo) ++m_weaponQAFrame;
-    if (m_weaponQA && m_weaponQAFrame > 820) return false;
+    if (m_weaponQA && m_weaponQAFrame > (std::wcsstr(GetCommandLineW(), L"--pose-review") ? 575 : 820)) return false;
 
     return true;
 }
@@ -2571,7 +2737,7 @@ void ApplicationClass::ProcessEditorRequests()
         {
             if (m_sceneManager.SaveScene(req.path))
             {
-                m_sceneManager.SaveScene("Level.json");
+                m_sceneManager.SaveScene("levels/Level.json");
             }
             else
             {

@@ -19,7 +19,7 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src\Gameplay\AI\NpcNavMeshSystem.cpp" />
+    <ClCompile Include="src\Gameplay\AI\Navigation\NpcNavMeshSystem.cpp" />
     <ClCompile Include="src\Gameplay\Ship\RoomCullingSystem.cpp" />
     <ClCompile Include="src\Gameplay\Player\CharacterSpawnSystem.cpp" />
     <ClCompile Include="src\Gameplay\Combat\DamageSystem.cpp" />
@@ -63,7 +63,12 @@
     <ClCompile Include="src\Render\D3DClass.cpp" />
     <ClCompile Include="src\Render\Grass\GrassRenderer.cpp" />
     <ClCompile Include="src\Render\Material\MaterialClass.cpp" />
-    <ClCompile Include="src\Render\Model\assimpmodelclass.cpp" />
+    <ClCompile Include="src\Render\Model\assimpmodelclass.cpp">
+      <!-- Skeleton sampling dominates Debug frame time; retain symbols but
+           optimize this translation unit so Play remains responsive. -->
+      <Optimization Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Default</BasicRuntimeChecks>
+    </ClCompile>
     <ClCompile Include="src\Render\Model\modelclass.cpp" />
     <ClCompile Include="src\Render\Model\ModelManager.cpp" />
     <ClCompile Include="src\Render\Shader\BaseShader.cpp" />
@@ -92,33 +97,45 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="DebugHud.h" />
+    <ClInclude Include="EquipmentVisualComponent.h" />
+    <ClInclude Include="ItemDropSystem.h" />
+    <ClInclude Include="EquipmentVisualSystem.h" />
+    <ClInclude Include="src\Gameplay\Inventory\ItemSpawn.h" />
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentPackages.h" />
+    <ClInclude Include="src\Gameplay\Inventory\ItemGrip.h" />
+    <ClInclude Include="src\Gameplay\Inventory\CarryPose.h" />
+    <ClInclude Include="src\Gameplay\Inventory\HeldPropSystem.h" />
     <ClInclude Include="GameTimer.h" />
-    <ClInclude Include="NpcCombatSystem.h" />
-    <ClInclude Include="NpcCoverSystem.h" />
-    <ClInclude Include="NpcCoverQuery.h" />
-    <ClInclude Include="NpcTacticalDecisionSystem.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcNavMeshSystem.h" />
-    <ClInclude Include="src\Gameplay\AI\CrewTaskCoordinator.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcCombatDecisionRules.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcEngagementPosition.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcCombatMath.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcCombatModules.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcCombatModuleSystem.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcCombatDebugCommandSystem.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcCoverLifecycle.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcCoverTransitionDecision.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcCoverReservations.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcCoverProtection.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcBattleTelemetry.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcBattleDiagnostics.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcSimulationStudio.h" />
-    <ClInclude Include="NPCComponents.h" />
+    <ClInclude Include="src\Gameplay\AI\NpcLogicFlow.h" />
+    <ClInclude Include="src\Gameplay\AI\Combat\NpcCombatSystem.h" />
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverSystem.h" />
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverQuery.h" />
+    <ClInclude Include="src\Gameplay\AI\Decisions\NpcTacticalDecisionSystem.h" />
+    <ClInclude Include="src\Gameplay\AI\Navigation\NpcNavMeshSystem.h" />
+    <ClInclude Include="src\Gameplay\AI\Crew\CrewTaskCoordinator.h" />
+    <ClInclude Include="src\Gameplay\AI\NpcMedicalRules.h" />
+    <ClInclude Include="src\Gameplay\Medical\MedicalTreatment.h" />
+    <ClInclude Include="src\Gameplay\Medical\NpcMedicalEvacuation.h" />
+    <ClInclude Include="src\Gameplay\AI\Decisions\NpcCombatDecisionRules.h" />
+    <ClInclude Include="src\Gameplay\AI\Combat\NpcEngagementPosition.h" />
+    <ClInclude Include="src\Gameplay\AI\Combat\NpcCombatMath.h" />
+    <ClInclude Include="src\Gameplay\AI\Components\NpcCombatModules.h" />
+    <ClInclude Include="src\Gameplay\AI\Decisions\NpcCombatModuleSystem.h" />
+    <ClInclude Include="src\Gameplay\AI\Debug\NpcCombatDebugCommandSystem.h" />
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverLifecycle.h" />
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverTransitionDecision.h" />
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverReservations.h" />
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcCoverProtection.h" />
+    <ClInclude Include="src\Gameplay\AI\Debug\NpcBattleTelemetry.h" />
+    <ClInclude Include="src\Gameplay\AI\Debug\NpcBattleDiagnostics.h" />
+    <ClInclude Include="src\Gameplay\AI\Debug\NpcSimulationStudio.h" />
+    <ClInclude Include="src\Gameplay\AI\Components\NPCComponents.h" />
     <ClInclude Include="CharacterVitalsComponent.h" />
     <ClInclude Include="CharacterBodyDamage.h" />
     <ClInclude Include="CharacterBodyDebug.h" />
-    <ClInclude Include="NpcCommandSystem.h" />
-    <ClInclude Include="NpcUtilitySystem.h" />
-    <ClInclude Include="src\Gameplay\AI\NpcSquadCombatSystem.h" />
+    <ClInclude Include="src\Gameplay\AI\Decisions\NpcCommandSystem.h" />
+    <ClInclude Include="src\Gameplay\AI\Decisions\NpcUtilitySystem.h" />
+    <ClInclude Include="src\Gameplay\AI\Squad\NpcSquadCombatSystem.h" />
     <ClInclude Include="src\Gameplay\Lighting\SpotLightComponent.h" />
     <ClInclude Include="src\Gameplay\Power\GeneratorComponent.h" />
     <ClInclude Include="src\Gameplay\Power\GeneratorSystem.h" />
@@ -138,6 +155,7 @@
     <ClInclude Include="src\Animation\MeleeActionJson.h" />
     <ClInclude Include="src\Animation\AnimationController.h" />
     <ClInclude Include="src\Animation\AnimationSystem.h" />
+    <ClInclude Include="src\Animation\AnimationProfile.h" />
     <ClInclude Include="src\Debug\AreaDebugRenderer.h" />
     <ClInclude Include="src\Assets\AssetsLoadSystem.h" />
     <ClInclude Include="src\Gameplay\Player\CharacterControllerSystem.h" />
@@ -155,12 +173,25 @@
     <ClInclude Include="src\Gameplay\Interaction\TriggerZoneSystem.h" />
     <ClInclude Include="src\Gameplay\Interaction\TriggerActionSystem.h" />
     <ClInclude Include="src\Gameplay\UI\GameHud.h" />
+    <ClInclude Include="src\Gameplay\UI\InventoryHud.h" />
     <ClInclude Include="src\Gameplay\UI\GeneratorHud.h" />
     <ClInclude Include="src\Gameplay\Player\GameplayController.h" />
     <ClInclude Include="src\Gameplay\Player\GameplayInputSystem.h" />
     <ClInclude Include="src\Gameplay\Player\FirstPersonViewSystem.h" />
     <ClInclude Include="src\Gameplay\Interaction\InteractionSystem.h" />
+    <ClInclude Include="src\Gameplay\Inventory\ContainerRegistry.h" />
+    <ClInclude Include="src\Gameplay\Inventory\Registry.h" />
+    <ClInclude Include="src\Gameplay\Inventory\ItemRegistry.h" />
+    <ClInclude Include="src\Gameplay\Inventory\HandsComponent.h" />
+    <ClInclude Include="src\Gameplay\Inventory\InventoryTypes.h" />
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentComponent.h" />
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentDefinition.h" />
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentInstance.h" />
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentRegistry.h" />
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentSlot.h" />
+    <ClInclude Include="src\Gameplay\Inventory\EquipmentSystem.h" />
     <ClInclude Include="src\Gameplay\Inventory\InventoryComponent.h" />
+    <ClInclude Include="src\Gameplay\Inventory\InventoryJson.h" />
     <ClInclude Include="src\Gameplay\Inventory\InventorySystem.h" />
     <ClInclude Include="src\Gameplay\Inventory\WeaponPickupSystem.h" />
     <ClInclude Include="src\Core\JobSystem.h" />
@@ -191,6 +222,7 @@
     <ClInclude Include="src\Core\NpcBattleQA.inl" />
     <ClInclude Include="src\Core\FileSystem.h" />
     <ClInclude Include="src\Core\PhysicsWorld.h" />
+    <ClInclude Include="src\Physics\CharacterRagdoll.h" />
     <ClInclude Include="src\Physics\PhysicsRaycast.h" />
     <ClInclude Include="src\Core\SystemClass.h" />
     <ClInclude Include="src\Debug\CompartmentDebugRenderer.h" />
@@ -254,7 +286,7 @@
     <ClInclude Include="src\Gameplay\Ship\SubmarineSystem.h" />
     <ClInclude Include="src\Render\Model\TinyGltfModelClass.h" />
     <ClInclude Include="src\Gameplay\Ship\WorldAreaComponent.h" />
-    <ClInclude Include="StateSystem.h" />
+    <ClInclude Include="src\Gameplay\AI\Navigation\StateSystem.h" />
     <ClInclude Include="WorldEvent.h" />
     <ClInclude Include="WorldEventLog.h" />
   </ItemGroup>
@@ -439,4 +471,27 @@
     <Warning Condition="'$(AssimpRuntimeDll)'==''" Text="assimp-vc143-mt.dll was not found. The executable will build but cannot start until the Assimp runtime is placed next to it or AssimpRuntimeDll is set." />
     <Copy Condition="'$(AssimpRuntimeDll)'!=''" SourceFiles="$(AssimpRuntimeDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
+  <ItemGroup>
+    <ClInclude Include="src\Gameplay\Combat\NpcRangedCombatSystem.h" />
+    <ClInclude Include="src\Gameplay\AI\Cover\NpcTacticalTimers.h" />
+    <ClInclude Include="src\Gameplay\AI\Navigation\NpcCrowdSpacing.h" />
+    <ClInclude Include="src\Gameplay\AI\Navigation\NpcDoorwayGeometry.h" />
+    <ClInclude Include="src\Gameplay\AI\Navigation\NpcSpatialMath.h" />
+    <ClInclude Include="src\Gameplay\AI\Navigation\NpcRouteGeometry.h" />
+    <ClInclude Include="src\Gameplay\AI\Squad\NpcSquadGeometry.h" />
+    <ClInclude Include="src\Gameplay\AI\Squad\NpcSquadSupportPlanner.h" />
+    <ClInclude Include="src\Gameplay\AI\Lifecycle\NpcPlaySessionReset.h" />
+    <ClInclude Include="src\Editor\SceneCatalog.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="levels\CombatTrainingGround.json" />
+    <None Include="levels\CTG.json" />
+    <None Include="levels\f.json" />
+    <None Include="levels\Foyege_Arena_Compact_2v2.json" />
+    <None Include="levels\Level.json" />
+    <None Include="levels\LEVEL1.json" />
+    <None Include="levels\scene.json" />
+    <None Include="levels\scenes.json" />
+    <None Include="levels\scenes1.json" />
+  </ItemGroup>
 </Project>

@@ -36,16 +36,19 @@ $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 # Each case launches a fresh engine process, so Bullet, NavMesh and weapon
 # state from a previous battle cannot leak into the following seed.
 $scenarios = @(
-    [pscustomobject]@{ id='duel';       scene='CombatTrainingGround.json'; iridian=1; sirius=1; ticks=900;  hz=60; layout='open';     knowledge='unaware'; profile='full' }
-    [pscustomobject]@{ id='outnumbered';scene='CombatTrainingGround.json'; iridian=1; sirius=3; ticks=900;  hz=60; layout='open';     knowledge='unaware'; profile='full' }
-    [pscustomobject]@{ id='equal';      scene='CombatTrainingGround.json'; iridian=4; sirius=4; ticks=1200; hz=60; layout='occluded'; knowledge='contact'; profile='full' }
-    [pscustomobject]@{ id='authored';   scene='CombatTrainingGround.json'; iridian=1; sirius=1; ticks=1200; hz=60; layout='authored'; knowledge='unaware'; profile='full' }
+    [pscustomobject]@{ id='duel';       scene='levels/CombatTrainingGround.json'; iridian=1; sirius=1; ticks=900;  hz=60; layout='open';     knowledge='unaware'; profile='full' }
+    [pscustomobject]@{ id='outnumbered';scene='levels/CombatTrainingGround.json'; iridian=1; sirius=3; ticks=900;  hz=60; layout='open';     knowledge='unaware'; profile='full' }
+    [pscustomobject]@{ id='equal';      scene='levels/CombatTrainingGround.json'; iridian=4; sirius=4; ticks=1200; hz=60; layout='occluded'; knowledge='contact'; profile='full' }
+    [pscustomobject]@{ id='authored';   scene='levels/CombatTrainingGround.json'; iridian=1; sirius=1; ticks=1200; hz=60; layout='authored'; knowledge='unaware'; profile='full' }
 )
 if ($ScenarioFile) {
-    $scenarios = @(Get-Content -LiteralPath $ScenarioFile -Raw | ConvertFrom-Json)
+    # Windows PowerShell may emit a JSON array as one pipeline object.
+    # Enumerate it so distinct cases remain distinct scenarios below.
+    $scenarios = @(Get-Content -LiteralPath $ScenarioFile -Raw |
+        ConvertFrom-Json | ForEach-Object { $_ })
 }
 if ($Stress) {
-    $scenarios += [pscustomobject]@{ id='stress'; scene='CombatTrainingGround.json'; iridian=50; sirius=50; ticks=$StressTicks; hz=60; layout='open'; knowledge='unaware'; profile='full' }
+    $scenarios += [pscustomobject]@{ id='stress'; scene='levels/CombatTrainingGround.json'; iridian=50; sirius=50; ticks=$StressTicks; hz=60; layout='open'; knowledge='unaware'; profile='full' }
 }
 if ($Profile) {
     foreach ($scenario in $scenarios) { $scenario.profile = $Profile }
@@ -86,6 +89,7 @@ function Invoke-NpcBattle($scenario, [uint32]$seedValue, [string]$resultPath) {
         '--hz', "$($scenario.hz)", '--layout', $scenario.layout,
         '--knowledge', $scenario.knowledge, '--profile', $scenario.profile,
         '--report', ('"{0}"' -f $resultPath))
+    if ($scenario.player_target) { $argsForBattle += '--player-target' }
     if ($scenario.script) { $argsForBattle += @('--script', ('"{0}"' -f $scenario.script)) }
     if (Test-Path -LiteralPath $resultPath) {
         throw "A report already exists: $resultPath"
@@ -98,7 +102,10 @@ function Invoke-NpcBattle($scenario, [uint32]$seedValue, [string]$resultPath) {
             Stop-Process -Id $battle.Id -Force -ErrorAction SilentlyContinue
             throw "Battle timed out after $TimeoutSeconds seconds: $($scenario.id), seed $seedValue"
         }
-        if ($battle.ExitCode -ne 0 -or !(Test-Path -LiteralPath $resultPath)) {
+        # Start-Process on Windows PowerShell can leave ExitCode unset after
+        # WaitForExit even when the process produced its complete report.
+        if (($null -ne $battle.ExitCode -and $battle.ExitCode -ne 0) -or
+            !(Test-Path -LiteralPath $resultPath)) {
             $detail = (Get-Content -LiteralPath $stderrPath -Tail 8) -join ' '
             throw "Battle failed or report missing (exit $($battle.ExitCode)): $($scenario.id), seed $seedValue. $detail"
         }
@@ -121,7 +128,7 @@ function Select-DeterministicFields($report) {
         if ($entry.Name -notlike '*_ms') { $queries[$entry.Name] = $entry.Value }
     }
     ConvertTo-Json -InputObject @($report.frames, $report.metrics, $report.actors,
-        $queries, $report.events, $report.script_actions) -Depth 32 -Compress
+        $report.player_target, $queries, $report.events, $report.script_actions) -Depth 32 -Compress
 }
 
 foreach ($scenario in $scenarios) {
@@ -131,7 +138,10 @@ foreach ($scenario in $scenarios) {
         $scenario.profile -notin @('full','minimal','squad','authored')) {
         throw "Invalid scenario options: $($scenario.id)"
     }
-    if ($scenario.iridian -notin 1..50 -or $scenario.sirius -notin 1..50 -or
+    if ($scenario.iridian -notin 1..50 -or
+        ($scenario.player_target -and ($scenario.sirius -lt 0 -or $scenario.sirius -gt 50)) -or
+        (!$scenario.player_target -and $scenario.sirius -notin 1..50) -or
+        ($scenario.player_target -and $scenario.layout -ne 'authored') -or
         $scenario.hz -lt 15 -or $scenario.hz -gt 120 -or
         $scenario.ticks -lt 1 -or $scenario.ticks -gt 120000) {
         throw "Invalid roster, duration, or tick rate: $($scenario.id)"

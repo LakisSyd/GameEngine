@@ -24,7 +24,7 @@ if (Get-ChildItem -LiteralPath $outputPath -Force | Select-Object -First 1) {
 }
 # Copy the authored arena so the wounded fixture changes only its two
 # fighters. The published arena is never edited by this regression.
-$arenaPath = Join-Path $project 'CombatTrainingGround.json'
+$arenaPath = Join-Path $project 'levels/CombatTrainingGround.json'
 $arena = Get-Content -LiteralPath $arenaPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $left = @($arena.objects | Where-Object { $_.object_name -eq 'Iridian Arena NPC' })
 $right = @($arena.objects | Where-Object { $_.object_name -eq 'Sirius Arena NPC' })
@@ -42,9 +42,9 @@ ConvertTo-Json -InputObject $arena -Depth 100 | Set-Content -LiteralPath $wounde
 
 $scenarioPath = Join-Path $outputPath 'cover-route-cases.json'
 $scenarios = @(
-    @{ id='duel'; scene='CombatTrainingGround.json'; iridian=1; sirius=1;
+    @{ id='duel'; scene='levels/CombatTrainingGround.json'; iridian=1; sirius=1;
         ticks=900; hz=60; layout='open'; knowledge='unaware'; profile='full' },
-    @{ id='team_open'; scene='CombatTrainingGround.json'; iridian=2; sirius=1;
+    @{ id='team_open'; scene='levels/CombatTrainingGround.json'; iridian=2; sirius=1;
         ticks=1200; hz=60; layout='open'; knowledge='unaware'; profile='full' },
     @{ id='wounded_open'; scene=$woundedScene; iridian=1; sirius=1;
         ticks=480; hz=60; layout='authored'; knowledge='unaware'; profile='full' }

@@ -11,6 +11,8 @@
 class CharacterControllerSystem
 {
 public:
+    // Передаёт желаемое CharacterMovement физическому Bullet-контроллеру,
+    // обновляет землю, ступени, столкновения и итоговую Transform.position.
     static void Update(ECSRegistry& registry, float dt)
     {
         std::unordered_set<Entity> aliveCharacters;
@@ -237,18 +239,21 @@ public:
         }
     }
 
+    // true, пока для Entity исполняется автоматически найденный подъём на ступень.
     static bool IsAutomaticStepActive(Entity entity)
     {
         const auto it = s_traversal.find(entity);
         return it != s_traversal.end() && it->second.active;
     }
 
+    // Возвращает последний подтверждённый результат проверки опоры под капсулой.
     static bool HasGroundSupport(Entity entity)
     {
         const auto it = s_traversal.find(entity);
         return it != s_traversal.end() && it->second.hasGroundSupport;
     }
 
+    // true означает, что стоящая капсула намеренно зафиксирована от микроскольжения.
     static bool IsIdlePhysicsLocked(Entity entity)
     {
         const auto it = s_traversal.find(entity);
@@ -257,6 +262,7 @@ public:
 
     // The inspector calls this after editing settings. The next Update treats
     // the existing Bullet object as freshly configured without destroying it.
+    // Заставляет пересоздать физическую конфигурацию контроллера на следующем тике.
     static void ForceReconfigure(Entity entity)
     {
         s_traversal.erase(entity);

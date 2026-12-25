@@ -138,7 +138,7 @@ msbuild "C:\Users\Lakis\Desktop\DX_FrameWork\DX_FrameWork.sln" `
 - `src/Editor/EditorUI.cpp` — редактор и диагностические панели;
 - `src/Gameplay/Player/CharacterControllerSystem.h` — общая капсульная физика игрока и NPC;
 - `src/ECS/System/PhysicsSystem.cpp` — синхронизация Bullet и ECS;
-- `src/Gameplay/AI/NpcNavMeshSystem.cpp` — построение и запросы путей.
+- `src/Gameplay/AI/Navigation/NpcNavMeshSystem.cpp` — построение и запросы путей.
 
 ---
 
@@ -455,8 +455,8 @@ XMFLOAT3 Lerp(const XMFLOAT3& a, const XMFLOAT3& b, float t)
 
 ```cpp
 Entity entity = sceneManager.SpawnObject(std::move(desc));
-bool saved = sceneManager.SaveScene("Level.json");
-bool loaded = sceneManager.LoadScene("Level.json", device, context);
+bool saved = sceneManager.SaveScene("levels/Level.json");
+bool loaded = sceneManager.LoadScene("levels/Level.json", device, context);
 ```
 
 ### `SpawnObjectDesc`
@@ -522,7 +522,7 @@ if (objectJson.contains("heat"))
 - ссылки на Entity проходят remap;
 - runtime-указатели Bullet/D3D не пишутся в JSON;
 - после load внешние ресурсы пересоздаются;
-- старый `Level.json` всё ещё загружается.
+- короткое старое имя `Level.json` всё ещё загружается из `levels/`.
 
 ---
 

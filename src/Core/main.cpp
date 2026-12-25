@@ -43,6 +43,11 @@ namespace
                 options.realtime = true;
                 continue;
             }
+            if (name == L"--player-target")
+            {
+                options.playerTarget = true;
+                continue;
+            }
             if (++i == args.size() || args[i].starts_with(L"--"))
                 return false;
 
@@ -67,10 +72,11 @@ namespace
 
         return !options.scene.empty() && !options.report.empty() &&
             options.iridian >= 1 && options.iridian <= 50 &&
-            options.sirius >= 1 && options.sirius <= 50 &&
+            options.sirius <= 50 && (options.playerTarget || options.sirius >= 1) &&
             options.ticks >= 1 && options.ticks <= 120000 &&
             options.hz >= 15 && options.hz <= 120 &&
             (options.layout == "open" || options.layout == "occluded" || options.layout == "authored") &&
+            (!options.playerTarget || options.layout == "authored") &&
             (options.knowledge == "unaware" || options.knowledge == "contact") &&
             (options.profile == "full" || options.profile == "minimal" ||
                 options.profile == "squad" || options.profile == "authored");
@@ -102,7 +108,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR pCmdLine, 
         std::fputs("Usage: --npc-qa [--scene PATH] [--report PATH] [--seed N] [--iridian 1..50] "
             "[--sirius 1..50] [--ticks 1..120000] [--hz 15..120] "
             "[--layout open|occluded|authored] [--knowledge unaware|contact] "
-            "[--profile full|minimal|squad|authored] [--script PATH] [--realtime]\n", stderr);
+            "[--profile full|minimal|squad|authored] [--script PATH] [--player-target] [--realtime]\n", stderr);
         return 2;
     }
 

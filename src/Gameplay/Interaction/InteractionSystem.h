@@ -5,7 +5,7 @@
 #include <cameraclass.h>
 #include "Gameplay/Player/GameplayInputSystem.h"
 #include <ECSRegistry.h>
-#include "../../../NPCComponents.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
 #include "EventSystem.h"
 #include <PhysicsDebugRenderer.h>
 #include <Physics/PhysicsRaycast.h>

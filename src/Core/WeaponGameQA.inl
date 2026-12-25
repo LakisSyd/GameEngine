@@ -3,18 +3,79 @@
 #include <filesystem>
 #include <Json/json.hpp>
 #include "Animation/WeaponIKSystem.h"
+#include "Animation/AnimationSystem.h"
+
+// Exercise real NPC control and parallel sampling without changing any scene actor.
+static void ReviewNpcMotion(AssimpModelClass* model, const std::string& folder)
+{
+    ECSRegistry test;
+    const Entity actors[] = {test.CreateEntity(), test.CreateEntity()};
+    for (Entity actor : actors)
+    {
+        test.AddComponent(actor, ActiveComponent{});
+        test.AddComponent(actor, NPCComponent{});
+        test.AddComponent(actor, NpcBrainComponent{});
+        test.AddComponent(actor, CharacterMovement{});
+        test.AddComponent(actor, AnimationComponent{});
+        MeshRendererComponent mesh;
+        mesh.model = model;
+        test.AddComponent(actor, std::move(mesh));
+    }
+    std::ofstream trace(folder + "npc.jsonl", std::ios::trunc);
+    for (int frame = 0; frame < 360; ++frame)
+    {
+        auto* move = test.GetComponent<CharacterMovement>(actors[0]);
+        move->isMoving = (frame >= 140 && frame < 256) || (frame >= 262 && frame < 275);
+        move->locomotionState = !move->isMoving ? PlayerLocomotionState::Idle :
+            frame >= 185 && frame < 256 ? PlayerLocomotionState::Run : PlayerLocomotionState::Walk;
+        test.GetComponent<NpcBrainComponent>(actors[0])->state =
+            move->isMoving ? NpcState::Wandering : NpcState::Idle;
+        AnimationController::Update(test, 1.0f / 60);
+        AnimationSystem::Update(test, 1.0f / 60);
+        for (Entity actor : actors)
+        {
+            const auto& anim = *test.GetComponent<AnimationComponent>(actor);
+            const auto* clip = model->GetAnimation(anim.animationIndex);
+            nlohmann::json row = {{"frame",frame},{"actor",actor},{"time",anim.currentTime},
+                {"clip",clip ? clip->name : ""},{"idle",anim.motion.idleWeight},
+                {"duration",clip ? AnimationController::GetClipDurationSeconds(*clip) : 0},
+                {"elapsed",anim.motion.elapsed},{"mix",!anim.motion.from.empty()}};
+            for (const char* bone : {"mixamorig:Head","mixamorig:LeftFoot","mixamorig:RightFoot"})
+            {
+                DirectX::XMMATRIX matrix;
+                if (model->TryGetBoneModelTransform(anim, bone, matrix))
+                {
+                    DirectX::XMFLOAT4X4 mat;
+                    DirectX::XMStoreFloat4x4(&mat, matrix);
+                    row[bone] = {mat._41,mat._42,mat._43,mat._31,mat._32,mat._33};
+                }
+            }
+            trace << row.dump() << '\n';
+        }
+    }
+}
 
 void ApplicationClass::UpdateWeaponQAInput()
 {
     if (!m_input) return;
     if (m_weaponQAFrame == 0) m_input->KeyDown(VK_F5);
     if (m_weaponQAFrame == 1) m_input->KeyUp(VK_F5);
-    if (!m_weaponQA) return;
+    if (!m_weaponQA || std::wcsstr(GetCommandLineW(), L"--pose-review")) return;
     const int f = m_weaponQAFrame;
     for (unsigned int key : std::array<unsigned int,9>{
         'W', 'S', 'A', 'D', '1', '2', '3', VK_SHIFT, VK_ESCAPE })
         m_input->KeyUp(key);
     m_input->MouseLeftUp();
+    if (std::wcsstr(GetCommandLineW(), L"--motion-review"))
+    {
+        if ((f >= 55 && f < 255) || (f >= 405 && f < 555) ||
+            (f >= 600 && f < 607) || (f >= 612 && f < 700)) m_input->KeyDown('W');
+        if ((f >= 125 && f < 207) || (f >= 476 && f < 555)) m_input->KeyDown(VK_SHIFT);
+        if ((f >= 295 && f < 355) || (f >= 425 && f < 460) || (f >= 730 && f < 738))
+            m_input->MouseRightDown();
+        else m_input->MouseRightUp();
+        return;
+    }
     // Escape must reach Play interaction input without closing the application.
     if (f == 300) m_input->KeyDown(VK_ESCAPE);
     if ((f >= 80 && f < 280) || (f >= 560 && f < 620)) m_input->KeyDown('W');
@@ -31,7 +92,10 @@ void ApplicationClass::CaptureWeaponQAFrame()
 {
     namespace fs = std::filesystem;
     using nlohmann::json;
-    fs::create_directories("tools/qa/weapon_game");
+    const bool review = std::wcsstr(GetCommandLineW(), L"--pose-review") != nullptr;
+    const bool motionTest = std::wcsstr(GetCommandLineW(), L"--motion-review") != nullptr;
+    const std::string folder = motionTest ? "tools/qa/motion_review/" : review ? "tools/qa/pose_review/" : "tools/qa/weapon_game/";
+    fs::create_directories(folder);
     auto& registry = m_sceneManager.GetECSRegistry();
     const Entity player = m_gameplayController.GetPlayerEntity();
     const auto* animation = registry.GetComponent<AnimationComponent>(player);
@@ -40,7 +104,7 @@ void ApplicationClass::CaptureWeaponQAFrame()
     const auto* movement = registry.GetComponent<CharacterMovement>(player);
     const Entity weaponEntity = WeaponSystem::GetEquippedWeaponEntity(registry, player);
     auto* weapon = registry.GetComponent<WeaponComponent>(weaponEntity);
-    if (m_weaponQAFrame == 0) std::ofstream("tools/qa/weapon_game/frames.jsonl", std::ios::trunc);
+    if (m_weaponQAFrame == 0) std::ofstream(folder + "frames.jsonl", std::ios::trunc);
     if (animation && transform && mesh && mesh->model)
     {
         const auto* base = mesh->model->GetAnimation(animation->animationIndex);
@@ -54,7 +118,29 @@ void ApplicationClass::CaptureWeaponQAFrame()
             {"position",{transform->position.x,transform->position.y,transform->position.z}},
             {"speed",movement ? movement->currentSpeed : 0},
             {"shots",weapon ? weapon->shotsFired : 0}, {"weapon",weaponEntity}};
-        if (m_weaponQAFrame == 0 && weapon)
+        if (motionTest)
+        {
+            if (m_weaponQAFrame == 1) ReviewNpcMotion(mesh->model, folder);
+            const auto& blend = animation->motion;
+            row["blend"] = {blend.elapsed, blend.legs, blend.torso, blend.from.size(), blend.pose.size()};
+            registry.ForEach<FirstPersonViewComponent>([&](Entity e, FirstPersonViewComponent& view) {
+                if (view.owner != player || !view.syncAnimation) return;
+                if (const auto* fp = registry.GetComponent<AnimationComponent>(e))
+                    row["fp_blend"] = {fp->motion.elapsed,fp->motion.legs,fp->motion.torso,
+                        fp->motion.from.size(),fp->motion.pose.size()};
+            });
+            for (const char* name : {"mixamorig:RightHand", "mixamorig:LeftFoot", "mixamorig:Head"})
+            {
+                DirectX::XMMATRIX local;
+                if (mesh->model->TryGetBoneModelTransform(*animation, name, local))
+                {
+                    DirectX::XMFLOAT3 p;
+                    DirectX::XMStoreFloat3(&p, local.r[3]);
+                    row[name] = {p.x,p.y,p.z};
+                }
+            }
+        }
+        if (!motionTest && !review && m_weaponQAFrame == 0 && weapon)
         {
             auto* camera = registry.GetComponent<PlayCameraComponent>(player);
             FirstPersonViewComponent* arms = nullptr;
@@ -172,10 +258,13 @@ void ApplicationClass::CaptureWeaponQAFrame()
                 }
             }
         }
-        std::ofstream("tools/qa/weapon_game/frames.jsonl",std::ios::app) << row.dump() << '\n';
+        std::ofstream(folder + "frames.jsonl",std::ios::app) << row.dump() << '\n';
     }
     const int frame = m_weaponQAFrame;
-    if (frame != 60 && frame != 140 && frame != 240 && frame != 350 && frame != 410 && frame != 460 && frame != 540 && frame != 600 && frame != 710) return;
+    if (motionTest ? (frame != 53 && frame != 61 && frame != 90 && frame != 130 &&
+        frame != 170 && frame != 260 && frame != 288 && frame != 301 && frame != 318 &&
+        frame != 366 && frame != 380 && frame != 431 && frame != 452 && frame != 528) :
+        review ? frame % 8 != 4 : frame != 60 && frame != 140 && frame != 240 && frame != 350 && frame != 410 && frame != 460 && frame != 540 && frame != 600 && frame != 710) return;
     ID3D11Texture2D* buffer = nullptr;
     if (FAILED(m_direct3D->GetSwapChain()->GetBuffer(0,__uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&buffer)))) return;
     D3D11_TEXTURE2D_DESC desc;buffer->GetDesc(&desc);
@@ -190,7 +279,7 @@ void ApplicationClass::CaptureWeaponQAFrame()
         header.bfSize=header.bfOffBits+desc.Width*desc.Height*4;
         info.biSize=sizeof(info);info.biWidth=desc.Width;info.biHeight=-static_cast<LONG>(desc.Height);
         info.biPlanes=1;info.biBitCount=32;info.biCompression=BI_RGB;
-        std::ofstream output("tools/qa/weapon_game/frame_"+std::to_string(frame)+".bmp",std::ios::binary);
+        std::ofstream output(folder + "frame_"+std::to_string(frame)+".bmp",std::ios::binary);
         output.write(reinterpret_cast<char*>(&header),sizeof(header));output.write(reinterpret_cast<char*>(&info),sizeof(info));
         std::vector<unsigned char> pixels(desc.Width*4);
         for (UINT y=0;y<desc.Height;++y) {

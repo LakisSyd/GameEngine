@@ -58,7 +58,7 @@ public:
         if (!player)
             return;
 
-        if (input.Down(GameAction::PrecisionAim))
+        if (input.Down(GameAction::Aim) && input.Down(GameAction::PrecisionAim))
         {
             player->aimMode = PlayerComponent::AimMode::Precise;
 

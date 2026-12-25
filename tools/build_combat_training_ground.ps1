@@ -1,6 +1,6 @@
 param(
-    [string]$Source = "Level.json",
-    [string]$Output = "CombatTrainingGround.json"
+    [string]$Source = "levels/Level.json",
+    [string]$Output = "levels/CombatTrainingGround.json"
 )
 
 # Полигон собирается из уже настроенного игрока/оружия/рига проекта. Скрипт

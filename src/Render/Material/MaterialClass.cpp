@@ -82,6 +82,7 @@ void MaterialClass::SetTexture(size_t index, TextureClass* texture)
         m_texturePaths.resize(index + 1);
 
     m_ownedTextures[index].reset();
+    if (index == 0) fallbackTextures = false;
     m_textures[index] = texture;
 }
 
@@ -95,6 +96,7 @@ void MaterialClass::AdoptTexture(size_t index, std::unique_ptr<TextureClass> tex
         m_texturePaths.resize(index + 1);
 
     m_ownedTextures[index] = std::move(texture);
+    if (index == 0) fallbackTextures = false;
     m_textures[index] = m_ownedTextures[index].get();
 }
 

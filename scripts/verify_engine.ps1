@@ -15,6 +15,7 @@ $testProject = Join-Path $projectRoot 'tests\DXFrameworkCoreTests.vcxproj'
 
 function Find-MSBuild {
     $knownLocations = @(
+        'C:\Program Files\Microsoft Visual Studio\18\Insiders\MSBuild\Current\Bin\MSBuild.exe',
         'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe',
         'C:\Program Files\Microsoft Visual Studio\2022\Professional\MSBuild\Current\Bin\MSBuild.exe',
         'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MSBuild.exe',

@@ -41,7 +41,9 @@ public:
             bool     selected = (entity == selectedEntity);
 
             RenderMesh(context, mesh.model, world, view, projection,
-                material, lightColors, lightPositions, fog, selected, cameraPos);
+                material, lightColors, lightPositions, fog, selected, cameraPos,
+                0.f, registry.GetComponent<AnimationComponent>(entity), nullptr, nullptr, 1.f,
+                EquipmentVisualSystem::Prepare(registry, entity, *mesh.model));
         }
     }
 };

@@ -5,6 +5,9 @@
 #include <ECSRegistry.h>
 #include "CharacterVitalsComponent.h"
 #include "Components.h"
+#include "PlayerComponents.h"
+#include "Physics/CharacterRagdoll.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
 
 class PlayerVitalsSystem
 {
@@ -73,8 +76,28 @@ private:
             vitals.health -= vitals.suffocationDamagePerSecond * deltaTime;
         }
 
+        // Кровопотеря идёт у игрока и NPC через один и тот же компонент.
+        // Повязка обнулит bleedingRate, но уже потерянное HP не вернёт.
+        if (vitals.bleedingRate > 0.0f &&
+            !registry.HasComponent<InvulnerableComponent>(entity))
+        {
+            vitals.health -= vitals.bleedingRate * deltaTime;
+        }
+
         StaminaUpdate(registry, entity, vitals, deltaTime);
         vitals.Normalize();
+        if (registry.HasComponent<NPCComponent>(entity))
+        {
+            if (auto* legacy = registry.GetComponent<DamageableComponent>(entity))
+            {
+                legacy->maxHealth = vitals.maxHealth;
+                legacy->health = vitals.health;
+                legacy->Normalize();
+            }
+        }
+        if (vitals.health <= 0.0f && (registry.HasComponent<NPCComponent>(entity) ||
+            registry.HasComponent<PlayerComponent>(entity)))
+            FallenCharacter::Begin(registry, entity);
     }
 
     static void StaminaUpdate(

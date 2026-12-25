@@ -271,16 +271,22 @@ Renderer::Renderer(D3DClass* d3d, CameraClass* camera,
         // -- Pass: Shadow Map ------------------------------------------------------
         if (m_shadowMap)
         {
-            std::vector<Entity> visibleRooms;
-            if (m_camera)
-            {
-                RoomCullingSystem::BuildVisibleRooms(
-                    m_sceneManager->GetECSRegistry(), m_camera->GetPosition(), visibleRooms);
-            }
-
             m_shadowMap->SetRenderTarget(context);
             m_shadowMap->ClearRenderTarget(context);
-            RenderToShadowMap(context, m_shadowMap->GetLightViewProjection(), view, projection, visibleRooms);
+            // Даже при выключенных тенях очищаем depth texture до «полностью
+            // освещено». Шейдеры могут безопасно продолжать читать слот t7,
+            // а дорогой повторный рендер всех shadow caster пропускается.
+            if (m_sceneManager->GetWorldSettings().shadowsEnabled)
+            {
+                std::vector<Entity> visibleRooms;
+                if (m_camera)
+                {
+                    RoomCullingSystem::BuildVisibleRooms(
+                        m_sceneManager->GetECSRegistry(), m_camera->GetPosition(), visibleRooms);
+                }
+                RenderToShadowMap(context, m_shadowMap->GetLightViewProjection(),
+                    view, projection, visibleRooms);
+            }
             m_direct3D->SetBackBufferRenderTarget();
             m_direct3D->ResetViewport();
         }
@@ -373,7 +379,8 @@ Renderer::Renderer(D3DClass* d3d, CameraClass* camera,
                     mat, lightColors, lightPositions,
                     fog, false, cameraPosition,
                     TimeManager::UnscaledDeltaTime(), animation,
-                    lightDirectionsAndOuterCos, lightInnerCosAndFlags);
+                    lightDirectionsAndOuterCos, lightInnerCosAndFlags, 1.f,
+                    EquipmentVisualSystem::Prepare(m_sceneManager->GetECSRegistry(), entity, *mesh.model));
                 m_lastStats.refractionRenderedObjects++;
             }
 
@@ -698,6 +705,23 @@ Renderer::Renderer(D3DClass* d3d, CameraClass* camera,
             XMFLOAT3 localMax;
             mesh.model->GetBoundingBox(&localMin, &localMax);
             if (!cameraFrustum.IsVisible(world, localMin, localMax, shadowCasterPadding)) continue;
+
+            // The combined index count cannot be drawn with just the first part's buffer.
+            if (mesh.model->HasGarments())
+            {
+                const auto* visual = EquipmentVisualSystem::Prepare(registry, entity, *mesh.model);
+                UINT stride = sizeof(AssimpModelClass::VertexType), offset = 0;
+                context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                for (const auto& part : mesh.model->GetMeshParts())
+                {
+                    if (SkipMeshPart(part, visual)) continue;
+                    context->IASetVertexBuffers(0, 1, &part.vertexBuffer, &stride, &offset);
+                    context->IASetIndexBuffer(part.indexBuffer, DXGI_FORMAT_R32_UINT, 0);
+                    m_shadowShader->Render(context, part.indexCount, world, lightViewProj);
+                }
+                m_lastStats.shadowRenderedObjects++;
+                continue;
+            }
 
             if (mesh.useAsyncMesh && m_sceneManager->GetAssetLoadSystem() && !mesh.asyncModelPath.empty())
             {

@@ -32,7 +32,7 @@ function Read-Json([string]$Path) {
 function Copy-Record($Record) {
     ConvertTo-Json -InputObject $Record -Depth 100 -Compress | ConvertFrom-Json
 }
-$arena = Read-Json (Join-Path $project 'CombatTrainingGround.json')
+$arena = Read-Json (Join-Path $project 'levels/CombatTrainingGround.json')
 $floor = $arena.objects | Where-Object object_name -eq 'Combat Arena Floor'
 $iridian = $arena.objects | Where-Object object_name -eq 'Iridian Arena NPC'
 $sirius = $arena.objects | Where-Object object_name -eq 'Sirius Arena NPC'

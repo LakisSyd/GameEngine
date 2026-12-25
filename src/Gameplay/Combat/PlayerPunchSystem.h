@@ -1,4 +1,5 @@
 #pragma once
+#include "Gameplay/Inventory/HandsComponent.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +12,7 @@
 #include "Gameplay/Combat/WeaponSystem.h"
 #include "Gameplay/Player/GameplayInputSystem.h"
 #include "Gameplay/Player/PlayerComponents.h"
-#include "NPCComponents.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
 #include "Physics/PhysicsRaycast.h"
 
 class PlayerPunchSystem
@@ -29,7 +30,8 @@ public:
 
         const bool hasWeapon =
             WeaponSystem::GetEquippedWeaponEntity(registry, playerEntity) != INVALID_ENTITY;
-        if (hasWeapon)
+        const auto* hands = registry.GetComponent<HandsComponent>(playerEntity);
+        if (hasWeapon || (hands && !hands->IsEmpty()))
         {
             // При оружии ПКМ + ЛКМ всегда означает выстрел, даже если
             // игрок подобрал винтовку посреди незавершённого удара.
@@ -45,8 +47,7 @@ public:
         player->meleeGuardActive = animation->meleeActions.guardEnabled &&
             input.Down(GameAction::Aim);
 
-        if ((!animation->meleeActions.attackRequiresGuard ||
-                player->meleeGuardActive) &&
+        if (player->meleeGuardActive &&
             input.Pressed(GameAction::PrimaryMouse) && !player->punchActive)
         {
             struct Candidate { int index; int clip; float weight; };

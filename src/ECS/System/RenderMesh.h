@@ -18,6 +18,14 @@
 #include "ProjectionShaderClass.h"
 #include "PBRShaderClass.h"
 #include "TerrainBlendShaderClass.h"
+#include <EquipmentVisualSystem.h>
+
+inline bool SkipMeshPart(const AssimpModelClass::MeshPart& part, const EquipmentVisualComponent* visual)
+{
+    if (!part.vertexBuffer || !part.indexBuffer) return true;
+    if (part.garmentSource && !visual) return true;
+    return visual && part.garment && !visual->IsVisible(part.garmentIndex);
+}
 using namespace DirectX;
 
 #ifndef NUM_LIGHTS
@@ -39,14 +47,14 @@ inline void RenderMesh(
     float                deltaTime = 0.0f, AnimationComponent* animComp = nullptr,
     const XMFLOAT4*      lightDirectionsAndOuterCos = nullptr,
     const XMFLOAT4*      lightInnerCosAndFlags = nullptr,
-    float                emissionMultiplier = 1.0f)
+    float                emissionMultiplier = 1.0f, const EquipmentVisualComponent* visualComp = nullptr)
 {
     if (!model || !material) return;
 
     auto* shader = material->GetShader();
     if (!shader) return;
 
-    if (animComp && deltaTime > 0.0f && model->HasAnimations() && shader->GetType() == ShaderType::PBR)
+    if (animComp && !animComp->finalBoneMatrices.empty() && model->HasAnimations() && shader->GetType() == ShaderType::PBR)
     {
       
         model->SetBoneMatricesFromComponent(context, *animComp);
@@ -81,6 +89,7 @@ inline void RenderMesh(
         // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ: 1) пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ (пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ), 2) part.texture, 3) model->GetTexture()
         auto getTexSRV = [&](ID3D11ShaderResourceView* embedded) -> ID3D11ShaderResourceView*
             {
+                if (embedded && material->fallbackTextures) return embedded;
                 // 1. пїЅпїЅпїЅпїЅ 0 пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ (пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ) пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
                 if (auto* t0 = material->GetTexture(0))
                 {
@@ -111,13 +120,13 @@ inline void RenderMesh(
             }
         }
 
-        if (hasEmbedded)
+        if (hasEmbedded || model->HasGarments())
         {
             UINT stride = sizeof(AssimpModelClass::VertexType);
             UINT offset = 0;
             for (const auto& part : parts)
             {
-                if (!part.vertexBuffer || !part.indexBuffer) continue;
+                if (SkipMeshPart(part, visualComp)) continue;
 
                 context->IASetVertexBuffers(0, 1, &part.vertexBuffer, &stride, &offset);
                 context->IASetIndexBuffer(part.indexBuffer, DXGI_FORMAT_R32_UINT, 0);
@@ -185,6 +194,7 @@ inline void RenderMesh(
         // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ: 1) пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ (пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ), 2) пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ, 3) nullptr (fallback пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ)
         auto getTexSRV = [&](int slot, ID3D11ShaderResourceView* embedded) -> ID3D11ShaderResourceView*
             {
+                if (embedded && material->fallbackTextures) return embedded;
                 // пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ 0 (albedo) пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
                 if (auto* t = material->GetTexture((size_t)slot))
                 {
@@ -236,25 +246,26 @@ inline void RenderMesh(
 
         const auto& parts = model->GetMeshParts();
         const bool hasEmbedded = !parts.empty() && (
-            parts.size() > 1 ||
+            visualComp || parts.size() > 1 ||
             parts[0].texture != nullptr ||
             parts[0].normalMap != nullptr ||
             parts[0].metalness != nullptr ||
             parts[0].roughness != nullptr);
 
-        if (hasEmbedded)
+        if (hasEmbedded || model->HasGarments())
         {
             UINT stride = sizeof(AssimpModelClass::VertexType);
             UINT offset = 0;
 
             for (const auto& part : parts)
             {
-                if (!part.vertexBuffer || !part.indexBuffer) continue;
+                if (SkipMeshPart(part, visualComp)) continue;
 
                 context->IASetVertexBuffers(0, 1, &part.vertexBuffer, &stride, &offset);
                 context->IASetIndexBuffer(part.indexBuffer, DXGI_FORMAT_R32_UINT, 0);
                 context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
+                model->BindShapeKeys(context, &part, animComp);
                 const bool needsBlend = matIsGlass || part.isGlass;
                 if (needsBlend) enableGlassBlend();
 
@@ -291,6 +302,7 @@ inline void RenderMesh(
         }
         else
         {
+            model->BindShapeKeys(context, parts.empty() ? nullptr : &parts.front(), animComp);
             if (matIsGlass) enableGlassBlend();
 
             ID3D11ShaderResourceView* albedoSRV = getTexSRV(0, nullptr);
@@ -318,6 +330,7 @@ inline void RenderMesh(
             context->PSSetShaderResources(0, 4, nullSRVs);
         }
 
+        model->BindShapeKeys(context, nullptr, nullptr);
         break;
     }
     case ShaderType::Projection:
@@ -375,19 +388,20 @@ inline void RenderMesh(
             if (part.texture) { anyEmbedded = true; break; }
         }
 
-        if (anyEmbedded)
+        if (anyEmbedded || model->HasGarments())
         {
             UINT stride = sizeof(AssimpModelClass::VertexType);
             UINT offset = 0;
             for (const auto& part : parts)
             {
-                if (!part.vertexBuffer || !part.indexBuffer) continue;
+                if (SkipMeshPart(part, visualComp)) continue;
 
                 context->IASetVertexBuffers(0, 1, &part.vertexBuffer, &stride, &offset);
                 context->IASetIndexBuffer(part.indexBuffer, DXGI_FORMAT_R32_UINT, 0);
                 context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-                s->Render(context, part.indexCount, world, view, projection, fallbackSRV);
+                s->Render(context, part.indexCount, world, view, projection,
+                    part.texture && material->fallbackTextures ? part.texture : fallbackSRV);
 
                 ID3D11ShaderResourceView* nullSRV = nullptr;
                 context->PSSetShaderResources(0, 1, &nullSRV);
@@ -440,7 +454,7 @@ inline void RenderMesh(
         UINT offset = 0;
         for (const auto& part : model->GetMeshParts())
         {
-            if (!part.vertexBuffer || !part.indexBuffer) continue;
+            if (SkipMeshPart(part, visualComp)) continue;
 
             context->IASetVertexBuffers(0, 1, &part.vertexBuffer, &stride, &offset);
             context->IASetIndexBuffer(part.indexBuffer, DXGI_FORMAT_R32_UINT, 0);
@@ -480,20 +494,20 @@ inline void RenderMesh(
             if (part.texture || part.normalMap) { anyEmbedded = true; break; }
         }
 
-        if (anyEmbedded)
+        if (anyEmbedded || model->HasGarments())
         {
             UINT stride = sizeof(AssimpModelClass::VertexType);
             UINT offset = 0;
             for (const auto& part : parts)
             {
-                if (!part.vertexBuffer || !part.indexBuffer) continue;
+                if (SkipMeshPart(part, visualComp)) continue;
 
                 context->IASetVertexBuffers(0, 1, &part.vertexBuffer, &stride, &offset);
                 context->IASetIndexBuffer(part.indexBuffer, DXGI_FORMAT_R32_UINT, 0);
                 context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
                 // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
-                ID3D11ShaderResourceView* srv0 = fallbackBaseSRV ? fallbackBaseSRV : part.texture;
+                ID3D11ShaderResourceView* srv0 = part.texture && material->fallbackTextures ? part.texture : (fallbackBaseSRV ? fallbackBaseSRV : part.texture);
                 ID3D11ShaderResourceView* srv1 = fallbackNormalSRV ? fallbackNormalSRV : part.normalMap;
 
                 s->Render(context, part.indexCount,
@@ -532,19 +546,19 @@ inline void RenderMesh(
             if (part.texture) { anyEmbedded = true; break; }
         }
 
-        if (anyEmbedded)
+        if (anyEmbedded || model->HasGarments())
         {
             UINT stride = sizeof(AssimpModelClass::VertexType);
             UINT offset = 0;
             for (const auto& part : parts)
             {
-                if (!part.vertexBuffer || !part.indexBuffer) continue;
+                if (SkipMeshPart(part, visualComp)) continue;
 
                 context->IASetVertexBuffers(0, 1, &part.vertexBuffer, &stride, &offset);
                 context->IASetIndexBuffer(part.indexBuffer, DXGI_FORMAT_R32_UINT, 0);
                 context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-                ID3D11ShaderResourceView* srv = fallbackSRV ? fallbackSRV : part.texture;
+                ID3D11ShaderResourceView* srv = part.texture && material->fallbackTextures ? part.texture : (fallbackSRV ? fallbackSRV : part.texture);
                 s->Render(context, part.indexCount,
                     world, view, projection, srv, fogStart, fogEnd);
 
@@ -574,19 +588,19 @@ inline void RenderMesh(
             if (part.texture) { anyEmbedded = true; break; }
         }
 
-        if (anyEmbedded)
+        if (anyEmbedded || model->HasGarments())
         {
             UINT stride = sizeof(AssimpModelClass::VertexType);
             UINT offset = 0;
             for (const auto& part : parts)
             {
-                if (!part.vertexBuffer || !part.indexBuffer) continue;
+                if (SkipMeshPart(part, visualComp)) continue;
 
                 context->IASetVertexBuffers(0, 1, &part.vertexBuffer, &stride, &offset);
                 context->IASetIndexBuffer(part.indexBuffer, DXGI_FORMAT_R32_UINT, 0);
                 context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-                ID3D11ShaderResourceView* srv = fallbackSRV ? fallbackSRV : part.texture;
+                ID3D11ShaderResourceView* srv = part.texture && material->fallbackTextures ? part.texture : (fallbackSRV ? fallbackSRV : part.texture);
                 s->Render(context, part.indexCount,
                     world, view, projection, srv, material->GetClipPlane());
 

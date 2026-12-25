@@ -264,6 +264,14 @@ public:
             EndBatch();
     }
 
+    // Vector strokes in logical panel coordinates. Called inside BeginBatch/EndBatch.
+    void DrawStroke(float x1, float y1, float x2, float y2, float width, const D2D1_COLOR_F& color)
+    {
+        if (!m_renderTarget || !m_whiteBrush || !m_isDrawing) return;
+        m_whiteBrush->SetColor(color);
+        m_renderTarget->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), m_whiteBrush, width);
+    }
+
     void DrawFilledRect(
         float x,
         float y,
@@ -388,6 +396,24 @@ public:
         if (ownsDrawSession)
             EndBatch();
     }
+
+    // Draw and hit-test a HUD panel in the same logical coordinates.
+    class PanelTransform
+    {
+        ID2D1RenderTarget* target;
+        D2D1_MATRIX_3X2_F saved{};
+    public:
+        PanelTransform(DWriteTextSystem& text, float scale, float x, float y)
+            : target(text.m_renderTarget)
+        {
+            if (!target) return;
+            target->GetTransform(&saved);
+            target->SetTransform(D2D1::Matrix3x2F(scale, 0, 0, scale, x, y));
+        }
+        PanelTransform(const PanelTransform&) = delete;
+        PanelTransform& operator=(const PanelTransform&) = delete;
+        ~PanelTransform() { if (target) target->SetTransform(saved); }
+    };
 
     void BeginBatch()
     {

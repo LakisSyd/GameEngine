@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <algorithm>
 #include <cmath>
@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include "DWriteTextSystem.h"
+#include "InventoryHud.h"
 #include "Components.h"
 #include "ECSRegistry.h"
 #include "Gameplay/Player/GameplayInputSystem.h"
@@ -14,12 +15,12 @@
 
 #include "Gameplay/Combat/WeaponComponent.h"
 #include "Gameplay/Inventory/InventoryComponent.h"
-#include "Gameplay/AI/CrewTaskCoordinator.h"
+#include "Gameplay/AI/Crew/CrewTaskCoordinator.h"
 #include "Gameplay/Ship/RoomCullingSystem.h"
 #include "Gameplay/Ship/ShipAlertSystem.h"
 
 #include "../../WorldEventLog.h"
-#include "../../../NPCComponents.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
 
 struct GameHudStats
 {
@@ -59,6 +60,7 @@ struct GameHudContext
 class GameHud
 {
 public:
+    InventoryHud inventoryPanel;
 
     void Render(
         DWriteTextSystem& text,
@@ -106,6 +108,14 @@ public:
 
         text.BeginBatch();
 
+        if (inventoryPanel.open)
+        {
+            inventoryPanel.Draw(text, registry, player, screenWidth, screenHeight,
+                GetInventoryItemName, Utf8ToWide);
+            text.EndBatch();
+            return;
+        }
+
         const auto* playerVitals =
             player != INVALID_ENTITY
             ? registry.GetComponent<CharacterVitalsComponent>(player)
@@ -131,11 +141,11 @@ public:
         {
             DrawPlayerVitals(
                 text,
-                *playerVitals,
+                *playerVitals, screenWidth,
                 screenHeight);
         }
 
-        DrawEnvironmentStatus(
+        if (playerRoom || m_showDebug) DrawEnvironmentStatus(
             text,
             playerRoom,
             screenWidth);
@@ -165,7 +175,7 @@ public:
             text,
             screenWidth);
 
-        DrawCrewStatus(text, stats);
+        if (stats.openCrewTasks || m_showDebug) DrawCrewStatus(text, stats);
 
         if (context.showObserverRadio && !m_showEventLog)
             DrawObserverRadio(text, registry, context, screenWidth, screenHeight);
@@ -297,172 +307,48 @@ private:
         return buffer;
     }
 
-    static void DrawPlayerVitals(
-        DWriteTextSystem& text,
-        const CharacterVitalsComponent& vitals,
-        float screenHeight)
+    static void DrawPlayerVitals(DWriteTextSystem& text,const CharacterVitalsComponent& v,
+        float width,float height)
     {
-        constexpr float panelWidth = 276.0f;
-        constexpr float panelHeight = 116.0f;
-        constexpr float labelWidth = 72.0f;
-        constexpr float barWidth = 136.0f;
-        constexpr float barHeight = 7.0f;
-
-        constexpr float x = 22.0f;
-        const float y =
-            (std::max)(18.0f, screenHeight - panelHeight - 22.0f);
-
-        text.DrawFilledRect(
-            x,
-            y,
-            panelWidth,
-            panelHeight,
-            D2D1::ColorF(0.012f, 0.026f, 0.034f, 0.84f));
-
-        text.DrawRectOutline(
-            x,
-            y,
-            panelWidth,
-            panelHeight,
-            1.0f,
-            D2D1::ColorF(0.12f, 0.31f, 0.38f, 0.86f));
-
-        text.DrawFilledRect(
-            x,
-            y,
-            4.0f,
-            panelHeight,
-            D2D1::ColorF(0.22f, 0.82f, 0.94f, 1.0f));
-
-        text.DrawSmallTextLineColor(
-            L"EVA SUIT // LIFE SUPPORT",
-            x + 14.0f,
-            y + 7.0f,
-            panelWidth - 24.0f,
-            D2D1::ColorF(0.42f, 0.86f, 0.94f, 0.96f));
-
-        const float healthRatio =
-            Ratio(
-                vitals.health,
-                vitals.maxHealth);
-
-        const float staminaRatio =
-            Ratio(
-                vitals.stamina,
-                vitals.maxStamina);
-
-        const float oxygenRatio =
-            Ratio(
-                vitals.oxygen,
-                vitals.maxOxygen);
-
-        DrawVital(
-            text,
-            L"VITALS",
-            x + 14.0f,
-            y + 38.0f,
-            labelWidth,
-            barWidth,
-            barHeight,
-            healthRatio,
-            healthRatio > 0.35f
-            ? D2D1::ColorF(
-                0.86f,
-                0.90f,
-                0.88f,
-                1.0f)
-            : D2D1::ColorF(
-                0.96f,
-                0.24f,
-                0.18f,
-                1.0f));
-
-        DrawVital(
-            text,
-            L"MOTION",
-            x + 14.0f,
-            y + 65.0f,
-            labelWidth,
-            barWidth,
-            barHeight,
-            staminaRatio,
-            staminaRatio > 0.20f
-            ? D2D1::ColorF(
-                0.28f,
-                0.82f,
-                0.65f,
-                1.0f)
-            : D2D1::ColorF(
-                0.95f,
-                0.61f,
-                0.22f,
-                1.0f));
-
-        DrawVital(
-            text,
-            L"OXYGEN",
-            x + 14.0f,
-            y + 92.0f,
-            labelWidth,
-            barWidth,
-            barHeight,
-            oxygenRatio,
-            oxygenRatio > 0.25f
-            ? D2D1::ColorF(0.22f, 0.72f, 0.98f, 1.0f)
-            : D2D1::ColorF(0.98f, 0.34f, 0.18f, 1.0f));
-    }
-
-    static void DrawVital(
-        DWriteTextSystem& text,
-        const wchar_t* label,
-        float x,
-        float y,
-        float labelWidth,
-        float barWidth,
-        float barHeight,
-        float ratio,
-        const D2D1_COLOR_F& color)
-    {
-        text.DrawSmallTextLineColor(
-            label,
-            x,
-            y - 9.0f,
-            labelWidth,
-            D2D1::ColorF(
-                0.72f,
-                0.78f,
-                0.78f,
-                0.92f));
-
-        text.DrawFilledRect(
-            x + labelWidth,
-            y,
-            barWidth,
-            barHeight,
-            D2D1::ColorF(
-                0.04f,
-                0.06f,
-                0.065f,
-                0.78f));
-
-        text.DrawFilledRect(
-            x + labelWidth,
-            y,
-            barWidth * std::clamp(ratio, 0.0f, 1.0f),
-            barHeight,
-            color);
-
-        const std::wstring percent =
-            std::to_wstring(
-                static_cast<int>(ratio * 100.0f + 0.5f)) +
-            L"%";
-
-        text.DrawSmallTextLineColor(
-            percent.c_str(),
-            x + labelWidth + barWidth + 8.0f,
-            y - 9.0f,
-            48.0f,
-            color);
+        using C=D2D1::ColorF;
+        const float k=std::clamp((std::min)(width/1120.f,height/680.f),.45f,1.55f);
+        DWriteTextSystem::PanelTransform panel(text,k,0,height-58*k);
+        const C white(0xf1f1e8), shadow(0x080b09,.68f), red(0xff735f), gold(0xf3cb72);
+        auto tint=[&](float f){return f<.25f?red:f<.5f?gold:white;};
+        auto stroke=[&](float x,float y,float a,float b,C c){
+            text.DrawStroke(x+1,y+1,a+1,b+1,4,shadow);
+            text.DrawStroke(x,y,a,b,2.4f,c);
+        };
+        auto bar=[&](float x,float y,float w,float f,C c){
+            text.DrawFilledRect(x-1,y-1,w+2,6,shadow);
+            text.DrawFilledRect(x,y,w,4,C(0xb4bbb2,.36f));
+            if(f>0) text.DrawFilledRect(x,y,w*f,4,c);
+        };
+        float stamina=Ratio(v.stamina,v.maxStamina);
+        C move=v.staminaExhausted?red:tint(stamina);
+        text.DrawFilledRect(39,5,6,6,move);
+        stroke(38,14,32,25,move); stroke(38,14,46,21,move); stroke(46,21,52,16,move);
+        stroke(37,14,29,14,move); stroke(29,14,24,20,move);
+        stroke(32,25,42,29,move); stroke(42,29,40,37,move); stroke(32,25,22,35,move);
+        bar(62,23,163,stamina,move);
+        const float x=width/k-209;
+        float hp=Ratio(v.health,v.maxHealth), oxygen=Ratio(v.oxygen,v.maxOxygen);
+        auto number=[&](float left,float f,C c){
+            auto str=std::to_wstring(int(std::round(f*100)));
+            text.DrawSmallTextLineColor(str.c_str(),left+35,7,44,shadow);
+            text.DrawSmallTextLineColor(str.c_str(),left+34,6,44,c);
+            bar(left,34,72,f,c);
+        };
+        number(x,hp,tint(hp)); number(x+100,oxygen,tint(oxygen));
+        text.DrawFilledRect(x+10,5,7,23,tint(hp));text.DrawFilledRect(x+2,13,23,7,tint(hp));
+        text.DrawTextLineColor(L"O",x+100,1,tint(oxygen));
+        text.DrawSmallTextLineColor(L"2",x+118,11,15,tint(oxygen));
+        if(v.bleedingRate>0 || v.firstAidProgress>0){
+            text.DrawFilledRect(x-2,-30,176,28,shadow);
+            text.DrawSmallTextLineColor(v.firstAidProgress>0?L"Перевязка":L"Кровотечение",x+8,-28,165,
+                v.firstAidProgress>0?white:red);
+            if(v.firstAidProgress>0) bar(x,-5,172,Ratio(v.firstAidProgress,3.f),gold);
+        }
     }
 
     static std::wstring Utf8ToWide(const std::string& value)
@@ -795,148 +681,44 @@ private:
             D2D1::ColorF(0.88f, 0.95f, 0.95f, 1.0f));
     }
 
-    static void DrawInventory(
-        DWriteTextSystem& text,
-        ECSRegistry& registry,
-        Entity player,
-        float screenWidth,
-        float screenHeight)
+    static void DrawInventory(DWriteTextSystem& text,ECSRegistry& registry,Entity player,
+        float width,float height)
     {
-        constexpr float slotWidth = 108.0f;
-        constexpr float slotHeight = 55.0f;
-        constexpr float gap = 7.0f;
-        constexpr float panelPadding = 9.0f;
-        constexpr float headerHeight = 21.0f;
-        constexpr float panelWidth =
-            slotWidth * static_cast<float>(InventoryComponent::SlotCount) +
-            gap * static_cast<float>(InventoryComponent::SlotCount - 1) +
-            panelPadding * 2.0f;
-        constexpr float panelHeight =
-            headerHeight + slotHeight + panelPadding * 2.0f;
-
-        const float panelX =
-            (std::max)(10.0f, screenWidth * 0.5f - panelWidth * 0.5f);
-        const float panelY =
-            (std::max)(12.0f, screenHeight - panelHeight - 18.0f);
-
-        text.DrawFilledRect(
-            panelX,
-            panelY,
-            panelWidth,
-            panelHeight,
-            D2D1::ColorF(0.009f, 0.022f, 0.030f, 0.86f));
-        text.DrawRectOutline(
-            panelX,
-            panelY,
-            panelWidth,
-            panelHeight,
-            1.0f,
-            D2D1::ColorF(0.10f, 0.28f, 0.36f, 0.90f));
-        text.DrawSmallTextLineColor(
-            L"QUICK ACCESS // 1-3",
-            panelX + panelPadding,
-            panelY + 2.0f,
-            panelWidth - panelPadding * 2.0f,
-            D2D1::ColorF(0.36f, 0.69f, 0.76f, 0.94f));
-
-        const auto* inventory = player != INVALID_ENTITY
-            ? registry.GetComponent<InventoryComponent>(player)
-            : nullptr;
-
-        Entity legacyWeapon = INVALID_ENTITY;
-        if (!inventory && player != INVALID_ENTITY)
-        {
-            if (const auto* equipped =
-                registry.GetComponent<EquippedWeaponComponent>(player))
-            {
-                legacyWeapon = equipped->weapon;
-            }
+        using C=D2D1::ColorF;
+        const auto* inv=registry.GetComponent<InventoryComponent>(player);
+        const auto* hands=registry.GetComponent<HandsComponent>(player);
+        InventoryCell held;
+        if(hands) held=hands->held;
+        else if(const auto* gear=registry.GetComponent<EquippedWeaponComponent>(player)) held.value=gear->weapon;
+        const float k=std::clamp((std::min)(width/1120.f,height/680.f),.45f,1.55f);
+        DWriteTextSystem::PanelTransform panel(text,k,0,height-78*k);
+        const C ink(0xf1f1e9),gold(0xe9c786),shadow(0x0b0e0b,.62f);
+        auto definition=[&](InventoryCell cell)->const EquipmentDefinition*{
+            if(cell.Item()==INVALID_ITEM_ID)return nullptr;
+            const auto* item=registry.Context<ItemRegistry>().Get(cell.Item());
+            return item?registry.Context<EquipmentRegistry>().Get(item->definitionID):nullptr;
+        };
+        for(std::size_t j=0;j<InventoryComponent::SlotCount;++j){
+            auto cell=inv?inv->shortcuts[j]:j==0?held:InventoryCell{};
+            const bool active=!cell.IsEmpty() && cell==held;
+            float x=width/(2*k)-102+69*float(j);
+            text.DrawFilledRect(x,0,66,65,active?C(0x73432a,.84f):shadow);
+            text.DrawFilledRect(x,62,66,3,active?gold:C(0xadb4aa,.38f));
+            text.DrawSmallTextLineColor(std::to_wstring(j+1).c_str(),x+5,0,22,active?gold:ink);
+            if (auto* weapon=registry.GetComponent<WeaponComponent>(cell.Weapon()))
+                InventoryHud::Gun(text,x+4,25,.58f,weapon->pistolPose,ink);
+            else if(auto* def=definition(cell))
+                InventoryHud::Icon(text,def->slot,x+16,16,1.07f,ink);
         }
-
-        for (std::size_t slot = 0;
-            slot < InventoryComponent::SlotCount;
-            ++slot)
-        {
-            const bool selected = inventory
-                ? inventory->activeSlot == slot
-                : slot == 0;
-            const Entity item = inventory
-                ? inventory->GetItem(slot)
-                : (slot == 0 ? legacyWeapon : INVALID_ENTITY);
-            const bool validItem =
-                item != INVALID_ENTITY &&
-                registry.IsAlive(item) &&
-                registry.HasComponent<WeaponComponent>(item);
-
-            const float x =
-                panelX + panelPadding +
-                static_cast<float>(slot) * (slotWidth + gap);
-            const float y = panelY + panelPadding + headerHeight;
-            const D2D1_COLOR_F accent = selected
-                ? D2D1::ColorF(0.26f, 0.84f, 0.96f, 1.0f)
-                : D2D1::ColorF(0.18f, 0.34f, 0.40f, 0.88f);
-
-            text.DrawFilledRect(
-                x,
-                y,
-                slotWidth,
-                slotHeight,
-                selected
-                ? D2D1::ColorF(0.035f, 0.12f, 0.15f, 0.94f)
-                : D2D1::ColorF(0.018f, 0.045f, 0.056f, 0.90f));
-            text.DrawRectOutline(
-                x,
-                y,
-                slotWidth,
-                slotHeight,
-                selected ? 2.0f : 1.0f,
-                accent);
-            text.DrawFilledRect(
-                x,
-                y,
-                selected ? slotWidth : 3.0f,
-                selected ? 3.0f : slotHeight,
-                accent);
-
-            const std::wstring key =
-                std::to_wstring(static_cast<unsigned int>(slot + 1));
-            text.DrawSmallTextLineColor(
-                key.c_str(),
-                x + 7.0f,
-                y + 5.0f,
-                16.0f,
-                accent);
-
-            const std::wstring itemName = validItem
-                ? GetInventoryItemName(registry, item)
-                : L"EMPTY";
-            text.DrawSmallTextLineColor(
-                itemName.c_str(),
-                x + 25.0f,
-                y + 5.0f,
-                slotWidth - 31.0f,
-                validItem
-                ? D2D1::ColorF(0.86f, 0.94f, 0.95f, 1.0f)
-                : D2D1::ColorF(0.34f, 0.43f, 0.46f, 0.86f));
-
-            if (validItem)
-            {
-                const auto* weapon =
-                    registry.GetComponent<WeaponComponent>(item);
-                const std::wstring details =
-                    weapon->isReloading
-                    ? L"RELOAD " + FormatFixed1(weapon->reloadTimer) + L"s"
-                    : L"DMG " + FormatFixed1(weapon->damage) +
-                        L"  A " + std::to_wstring(weapon->ammoInMagazine) +
-                        L"/" + std::to_wstring(weapon->reserveAmmo);
-
-                text.DrawSmallTextLineColor(
-                    details.c_str(),
-                    x + 7.0f,
-                    y + 29.0f,
-                    slotWidth - 14.0f,
-                    D2D1::ColorF(0.44f, 0.66f, 0.69f, 0.92f));
-            }
+        if(!held.IsEmpty()){
+            std::wstring name;
+            if(auto* def=definition(held)) name=Utf8ToWide(def->name);
+            if(auto* gun=registry.GetComponent<WeaponComponent>(held.Weapon()))
+                name=GetInventoryItemName(registry,held.Weapon())+L"    "+std::to_wstring(gun->ammoInMagazine)
+                    +L" / "+std::to_wstring(gun->reserveAmmo);
+            text.DrawFilledRect(22,-12,248,29,shadow);
+            text.DrawFilledRect(22,-12,3,29,gold);
+            text.DrawSmallTextLineColor(name.c_str(),34,-10,231,ink);
         }
     }
 

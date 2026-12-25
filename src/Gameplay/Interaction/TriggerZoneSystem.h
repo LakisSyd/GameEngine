@@ -12,7 +12,7 @@
 
 #include <Components.h>
 #include <ECSRegistry.h>
-#include "../../../NPCComponents.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
 
 #include "EventSystem.h"
 #include "TriggerZoneComponent.h"

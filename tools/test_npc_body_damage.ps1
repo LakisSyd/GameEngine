@@ -31,7 +31,7 @@ function Write-Json([string]$Path, $Value) {
 
 # Both actors are held through the normal command API. This isolates applied
 # DamageEvents from weapon damage while the full engine still ticks.
-$arena = Get-Content -LiteralPath (Join-Path $project 'CombatTrainingGround.json') -Raw -Encoding UTF8 |
+$arena = Get-Content -LiteralPath (Join-Path $project 'levels/CombatTrainingGround.json') -Raw -Encoding UTF8 |
     ConvertFrom-Json
 $subject = @($arena.objects | Where-Object object_name -eq 'Iridian Arena NPC')
 $other = @($arena.objects | Where-Object object_name -eq 'Sirius Arena NPC')

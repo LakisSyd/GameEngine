@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Scene = (Join-Path (Split-Path -Parent $PSScriptRoot) 'CombatTrainingGround.json'),
+    [string]$Scene = (Join-Path (Split-Path -Parent $PSScriptRoot) 'levels/CombatTrainingGround.json'),
     [Parameter(Mandatory)][string]$Output,
     [switch]$PairWander
 )

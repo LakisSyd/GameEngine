@@ -180,7 +180,13 @@ if roots != ['mixamorig:Hips']:
 if newdata.bones['mixamorig:RightHand'].parent.name != 'mixamorig:RightForeArm':
     raise RuntimeError('RightHand must follow RightForeArm across CTRL_Fist.R')
 newmesh=bpy.data.objects.new('Kevin_Body',mesh.data.copy());scene.collection.objects.link(newmesh)
-newmesh.data.transform(normal@world)
+newmesh.data.transform(normal@world, shape_keys=True)
+# Drivers reference the authoring rig. The game evaluates corrective keys
+# from the final mixed pose, so the exported rest weights must start at zero.
+if newmesh.data.shape_keys:
+    newmesh.data.shape_keys.animation_data_clear()
+    for key in newmesh.data.shape_keys.key_blocks[1:]:
+        key.value = 0.0
 # Mesh.copy() already carries the original 52 vertex groups and weights.
 # Creating them again gave this object 104 groups with duplicate .001 names.
 newmesh.parent=game
@@ -238,6 +244,7 @@ bpy.ops.wm.save_as_mainfile(filepath=str(ROOT/'assets/model/Kevin_Combat_Game.bl
 bpy.ops.object.select_all(action='DESELECT');game.select_set(True);newmesh.select_set(True)
 bpy.ops.export_scene.gltf(filepath=str(ROOT/'assets/model/Kevin_Combat_Game.glb'),export_format='GLB',
     use_selection=True,export_animations=True,export_frame_range=False,export_force_sampling=True,
+    export_morph=True,export_morph_normal=True,export_morph_animation=False,
     export_animation_mode='ACTIONS',export_yup=True,export_rest_position_armature=True)
 print('EXPORTED',report)
 runpy.run_path(str(ROOT/'tools/build_kevin_combat_fp.py'), run_name='__main__')

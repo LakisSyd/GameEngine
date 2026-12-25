@@ -8,7 +8,7 @@
 // The desktop app keeps its normal clock, inputs and graphics path.
 struct NpcBattleOptions
 {
-    std::string scene = "CombatTrainingGround.json";
+    std::string scene = "levels/CombatTrainingGround.json";
     std::filesystem::path report = "npc-battle.json";
     std::filesystem::path script;
     std::uint32_t seed = 1;
@@ -20,4 +20,5 @@ struct NpcBattleOptions
     std::string knowledge = "unaware";
     std::string profile = "full";
     bool realtime = false;
+    bool playerTarget = false; // Keep a live player in authored Battle QA fixtures.
 };

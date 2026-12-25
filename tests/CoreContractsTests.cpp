@@ -4,6 +4,11 @@
 #pragma warning(push)
 #pragma warning(disable: 4100 4456)
 #include "../src/Gameplay/Inventory/InventorySystem.h"
+#include "../src/Gameplay/Inventory/InventoryJson.h"
+#include "../src/Gameplay/Inventory/ItemSpawn.h"
+#include "../src/Gameplay/Inventory/ItemGrip.h"
+#include "../src/Gameplay/Inventory/WeaponPickupSystem.h"
+#include "../ItemDropSystem.h"
 #include "../src/Gameplay/Power/GeneratorSystem.h"
 #include "../src/Gameplay/Power/OxygenGeneratorSystem.h"
 #include "../src/Gameplay/Power/ShipPowerGridSystem.h"
@@ -21,24 +26,31 @@
 
 #include "../src/Animation/MeleeActionJson.h"
 #include "../src/Animation/TwoBoneIK.h"
-#include "../NPCComponents.h"
-#include "../NpcCoverQuery.h"
-#include "../NpcTacticalDecisionSystem.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
+#include "Gameplay/AI/Crew/CrewTaskCoordinator.h"
+#include "Gameplay/Medical/MedicalTreatment.h"
+#include "Gameplay/AI/Cover/NpcCoverQuery.h"
+#include "Gameplay/AI/Decisions/NpcTacticalDecisionSystem.h"
 #include "../CharacterBodyDebug.h"
-#include "../src/Gameplay/AI/NpcCrowdSpacing.h"
-#include "../src/Gameplay/AI/NpcCombatDecisionRules.h"
-#include "../src/Gameplay/AI/NpcEngagementPosition.h"
-#include "../src/Gameplay/AI/NpcCombatMath.h"
-#include "../src/Gameplay/AI/NpcCombatModules.h"
-#include "../src/Gameplay/AI/NpcCoverLifecycle.h"
-#include "../src/Gameplay/AI/NpcCoverProtection.h"
-#include "../src/Gameplay/AI/NpcCoverReservations.h"
-#include "../src/Gameplay/AI/NpcCoverTransitionDecision.h"
-#include "../src/Gameplay/AI/NpcSimulationStudio.h"
+#include "Gameplay/AI/Navigation/NpcCrowdSpacing.h"
+#include "Gameplay/AI/Navigation/NpcDoorwayGeometry.h"
+#include "Gameplay/AI/Decisions/NpcCombatDecisionRules.h"
+#include "Gameplay/AI/Combat/NpcEngagementPosition.h"
+#include "Gameplay/AI/Combat/NpcCombatMath.h"
+#include "Gameplay/AI/Components/NpcCombatModules.h"
+#include "Gameplay/AI/Cover/NpcCoverLifecycle.h"
+#include "Gameplay/AI/Cover/NpcCoverProtection.h"
+#include "Gameplay/AI/Cover/NpcCoverReservations.h"
+#include "Gameplay/AI/Cover/NpcCoverTransitionDecision.h"
+#include "Gameplay/AI/Navigation/NpcRouteGeometry.h"
+#include "Gameplay/AI/Debug/NpcSimulationStudio.h"
+#include "Gameplay/AI/Lifecycle/NpcPlaySessionReset.h"
+#include "../src/Editor/SceneCatalog.h"
 #include "../src/Gameplay/Combat/WeaponFiringRules.h"
 #include "../src/Physics/PhysicsRaycast.h"
 #include <BulletCollision/CollisionDispatch/btGhostObject.h>
 
+#include "Gameplay/Inventory/EquipmentPackages.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -120,17 +132,373 @@ namespace
     }
 }
 
+void TestContainerRegistry(void (*check)(bool, const char*));
+
 int main()
 {
     try
     {
+        TestContainerRegistry(Expect);
+        {
+            TemporaryDirectory root;
+            auto model = (root.Path()/"test.glb").string();
+            auto base = nlohmann::json::parse(R"({"version":1,"weapon":true,"bone":"mixamorig:RightHand","clip":"Kevin_Aim_Rifle","position":[0.036,0.044,0.08],"rotation":[0,0,0],"scale":[1,1,1]})");
+            WriteTextFile(root.Path()/"test.grip.json",base.dump());
+            WeaponComponent weapon;
+            FoyeGrip::Profile source;
+            Expect(FoyeGrip::Load(model,source,&weapon) && weapon.foyeGrip &&
+                !weapon.separateFPGrip && weapon.firstPersonGrip.position.y==.08f &&
+                weapon.worldGrip.position.z==-.044f &&
+                std::abs(weapon.worldGrip.rotation.x+DirectX::XM_PIDIV2)<.00001f,
+                "Foyeblend v1 converts hand axes once and initializes both views");
+            base["position"][0]=.12;
+            WriteTextFile(root.Path()/"test.fp.grip.json",base.dump());
+            Expect(FoyeGrip::Load(model,source,&weapon) && weapon.separateFPGrip &&
+                weapon.worldGrip.position.x==.036f && weapon.firstPersonGrip.position.x==.12f,
+                "FP sidecar changes only the first person grip");
+            WriteTextFile(root.Path()/"test.fp.grip.json","{");
+            Expect(FoyeGrip::Load(model,source,&weapon) && !weapon.separateFPGrip &&
+                weapon.firstPersonGrip.position.x==.036f && !FoyeGrip::Load(model,source),
+                "Malformed FP falls back to main grip and weapons cannot load as props");
+        }
+        {
+            TemporaryDirectory root;
+            auto addPackage = [&](const char* key, const std::string& manifest) {
+                const auto folder = root.Path() / key;
+                fs::create_directory(folder);
+                WriteTextFile(folder / "item.json", manifest);
+                WriteTextFile(folder / "model.glb", "fixture");
+            };
+            const std::string shirt = R"({"name":"Shirt","mesh":"DX_Shirt","slot":4,"wear_model":"model.glb"})";
+            addPackage("shirt", shirt);
+            addPackage("shirt2", shirt);
+            addPackage("bad", "{");
+            addPackage("missing", R"({"name":"X","mesh":"DX_Wear_X","slot":4,"wear_model":"missing.glb"})");
+            addPackage("flap", R"({"name":"Flap","mesh":"DX_Wear_1","slot":12,"wear_model":"model.glb","model":"drop.obj"})");
+            auto packages = EquipmentPackages::Discover(root.Path());
+            Expect(packages.size() == 2 && packages[0].definition.modelPath == "drop.obj" &&
+                packages[0].wornModel == root.Path() / "flap" / "model.glb",
+                "equipment separates worn and dropped models and ignores duplicate or broken manifests");
+            EquipmentRegistry catalog;
+            EquipmentDefinition saved;
+            saved.name = "Old shirt";
+            saved.maxDurability = 80.f;
+            saved.meshName = "DX_Shirt";
+            catalog.Register(saved);
+            EquipmentPackages::Merge(catalog, packages);
+            EquipmentPackages::Merge(catalog, packages);
+            Expect(catalog.Count() == 2 && catalog.Get(0)->name == "Old shirt" &&
+                catalog.Get(1)->meshName == "DX_Wear_1", "equipment imports preserve scene IDs across reloads");
+        }
+        Expect(NpcCombatMath::IsCloseChallenger(144, 25) &&
+            !NpcCombatMath::IsCloseChallenger(36, 25) &&
+            !NpcCombatMath::IsCloseChallenger(400, 49),
+            "only a materially closer threat within six metres challenges a lock");
+        {
+            ECSRegistry registry;
+            const auto create = [&]() {
+                const Entity e = registry.CreateEntity();
+                registry.AddComponent<ActiveComponent>(e, {});
+                registry.AddComponent<TransformComponent>(e, {});
+                registry.AddComponent<CharacterVitalsComponent>(e, {});
+                registry.AddComponent<FactionComponent>(e, {});
+                return e;
+            };
+            const auto medic = create(), first = create(), second = create();
+            registry.AddComponent<NPCComponent>(medic, {});
+            registry.AddComponent<NpcBrainComponent>(medic, {});
+            CrewMemberComponent crew;
+            crew.role = CrewRole::Medic;
+            registry.AddComponent<CrewMemberComponent>(medic, crew);
+            auto& current = *registry.GetComponent<CharacterVitalsComponent>(first);
+            auto& urgent = *registry.GetComponent<CharacterVitalsComponent>(second);
+            current.health = 65;
+            CrewTaskCoordinator::Update(registry, 1);
+            auto& assignment = registry.GetComponent<CrewMemberComponent>(medic)->assignedTask;
+            Expect(assignment == first, "medic takes stable patient");
+            urgent.health = 48;
+            CrewTaskCoordinator::Update(registry, 2);
+            Expect(assignment == first, "moderate injury does not interrupt stable care");
+            current.bleedingRate = 1;
+            MedicalTreatment::ApplyFirstAid(registry, medic, first, 1);
+            registry.GetComponent<NpcBrainComponent>(medic)->state = NpcState::Treating;
+            urgent.health = 15;
+            CrewTaskCoordinator::Update(registry, 3);
+            Expect(assignment == first, "finish an active bandage before switching");
+            MedicalTreatment::ApplyFirstAid(registry, medic, first, 1);
+            CrewTaskCoordinator::Update(registry, 4);
+            Expect(assignment == second && !registry.HasComponent<CrewTaskClaimComponent>(first),
+                "emergency patient interrupts routine healing and frees the old claim");
+
+            auto& physics = PhysicsWorld::Get();
+            physics.Initialize();
+            auto* world = physics.GetWorld();
+            registry.GetComponent<TransformComponent>(second)->position.x = 1.5f;
+            btBoxShape wallShape(btVector3(0.1f, 2, 1));
+            btRigidBody wall(0, nullptr, &wallShape);
+            wall.setCenterOfMassTransform(btTransform(btQuaternion::getIdentity(), btVector3(0.75f,1,0)));
+            world->addRigidBody(&wall);
+            MedicalTreatment::ApplyMedicTreatment(registry, medic, second, 1, 1);
+            Expect(urgent.health == 15, "wall blocks treatment within the distance threshold");
+            world->removeRigidBody(&wall);
+            MedicalTreatment::ApplyMedicTreatment(registry, medic, second, 1, 1);
+            Expect(urgent.health > 15, "treatment resumes after opening a passage");
+
+            btStaticPlaneShape floorShape(btVector3(0,1,0), 0);
+            btRigidBody floorBody(0, nullptr, &floorShape);
+            world->addRigidBody(&floorBody);
+            std::unordered_map<std::string, AssimpModelClass::BoneInfo> bones;
+            std::vector<XMFLOAT4X4> pose;
+            const auto bone = [&](const std::string& name, float x, float y, float z) {
+                auto& info = bones["mixamorig:" + name];
+                info.boneIndex = static_cast<int>(pose.size());
+                XMStoreFloat4x4(&info.offsetMatrix, XMMatrixTranslation(-x, -y, -z));
+                XMStoreFloat4x4(&pose.emplace_back(), XMMatrixIdentity());
+            };
+            bone("Hips", 0, 1, 0);
+            bone("Spine", 0, 1.12f, 0);
+            bone("Neck", 0, 1.55f, 0);
+            bone("Head", 0, 1.65f, 0);
+            for (float sign : {-1.0f, 1.0f})
+            {
+                const std::string side = sign < 0 ? "Left" : "Right";
+                bone(side+"UpLeg", sign*0.1f, 0.96f, 0);
+                bone(side+"Leg", sign*0.1f, 0.52f, 0.05f);
+                bone(side+"Foot", sign*0.1f, 0.09f, 0);
+                bone(side+"Arm", sign*0.21f, 1.48f, 0);
+                bone(side+"ForeArm", sign*0.31f, 1.23f, 0.02f);
+                bone(side+"Hand", sign*0.32f, 1.02f, 0.2f);
+            }
+            const auto model = XMMatrixScaling(1.1f,1.1f,1.1f) *
+                XMMatrixRotationY(1.2f) * XMMatrixTranslation(4,0.2f,3);
+            {
+                CharacterRagdoll doll;
+                Expect(!doll.Start({}, pose, model, btVector3(0,0,0)) &&
+                    world->getNumCollisionObjects() == 1, "invalid skeleton leaves no orphan bodies");
+                if (!doll.Start(bones, pose, model, btVector3(0,0,0)))
+                    throw std::runtime_error("valid ragdoll rejected");
+                doll.Sample(model, pose);
+                bool matched = true;
+                for (const auto& m : pose)
+                    for (int row = 0; row < 4; ++row)
+                        for (int col = 0; col < 4; ++col)
+                            matched &= std::abs(m.m[row][col] - (row == col ? 1.0f : 0.0f)) < 0.0001f;
+                Expect(matched && world->getNumConstraints() == 10,
+                    "ragdoll handoff preserves the pose under rotated scaled world transform");
+                for (int step = 0; step < 240; ++step) physics.Update(1.0f/60);
+                doll.Sample(model, pose);
+                Expect(doll.boundsMax.y < 0.95f && doll.boundsMin.y > -0.08f &&
+                    doll.boundsMax.y > 0.1f, "ragdoll settles on the floor under gravity");
+            }
+            Expect(world->getNumConstraints() == 0 && world->getNumCollisionObjects() == 1,
+                "ragdoll destruction removes joints and bodies");
+            world->removeRigidBody(&floorBody);
+            physics.Shutdown();
+        }
         TemporaryDirectory temporaryDirectory;
         const fs::path sandbox = temporaryDirectory.Path();
         const fs::path root = sandbox / "root";
         const fs::path outside = sandbox / "outside";
         fs::create_directories(outside);
 
+        {
+            const fs::path levels = sandbox / "levels";
+            fs::create_directories(levels);
+            WriteTextFile(levels / "Alpha.json",
+                R"({"scene_name":"Alpha","objects":[]})");
+            WriteTextFile(levels / "report.json",
+                R"({"scenario":"duel","actors":[]})");
+            WriteTextFile(levels / "unfinished.json", "{\"scene_name\":");
+            const auto found = SceneCatalog::Discover(levels);
+            Expect(found.size() == 1 && found.front().name == "Alpha",
+                "level picker lists scenes but excludes reports and incomplete JSON");
+        }
+
+        {
+            ECSRegistry registry;
+            const Entity medic = registry.CreateEntity();
+            const Entity patient = registry.CreateEntity();
+            const Entity equipment = registry.CreateEntity();
+
+            registry.AddComponent<ActiveComponent>(medic, ActiveComponent{});
+            NPCComponent combatMedic;
+            combatMedic.isHostile = true;
+            registry.AddComponent<NPCComponent>(medic, combatMedic);
+            registry.AddComponent<NPCCombatComponent>(medic, NPCCombatComponent{});
+            registry.AddComponent<NpcBrainComponent>(medic, NpcBrainComponent{});
+            registry.AddComponent<FactionComponent>(medic, FactionComponent{});
+            registry.AddComponent<CharacterVitalsComponent>(medic, CharacterVitalsComponent{});
+            registry.AddComponent<TransformComponent>(medic, TransformComponent{});
+            CrewMemberComponent crew;
+            crew.role = CrewRole::Medic;
+            registry.AddComponent<CrewMemberComponent>(medic, crew);
+
+            registry.AddComponent<ActiveComponent>(patient, ActiveComponent{});
+            registry.AddComponent<FactionComponent>(patient, FactionComponent{});
+            registry.AddComponent<CharacterVitalsComponent>(patient, CharacterVitalsComponent{});
+            registry.AddComponent<TransformComponent>(patient, TransformComponent{});
+
+            registry.AddComponent<ActiveComponent>(equipment, ActiveComponent{});
+            registry.AddComponent<TransformComponent>(equipment, TransformComponent{});
+            registry.AddComponent<RepairableComponent>(equipment, RepairableComponent{});
+            DamageableComponent damagedEquipment;
+            damagedEquipment.health = 90.0f;
+            registry.AddComponent<DamageableComponent>(equipment, damagedEquipment);
+
+            CrewTaskCoordinator::Update(registry, 1.0);
+            Expect(registry.GetComponent<CrewMemberComponent>(medic)->assignedTask == equipment,
+                "medic takes repair work while the crew is healthy");
+
+            registry.GetComponent<CharacterVitalsComponent>(patient)->health = 95.0f;
+            CrewTaskCoordinator::Update(registry, 1.5);
+            Expect(registry.GetComponent<CrewMemberComponent>(medic)->assignedTask == equipment,
+                "minor injury does not interrupt an existing repair assignment");
+
+            registry.GetComponent<CharacterVitalsComponent>(patient)->health = 20.0f;
+            CrewTaskCoordinator::Update(registry, 2.0);
+            const auto* medicalClaim = registry.GetComponent<CrewTaskClaimComponent>(patient);
+            Expect(registry.GetComponent<CrewMemberComponent>(medic)->assignedTask == patient &&
+                medicalClaim && medicalClaim->assignee == medic &&
+                medicalClaim->type == CrewTaskType::TreatPatient &&
+                !registry.HasComponent<CrewTaskClaimComponent>(equipment),
+                "urgent patient preempts repair and releases the equipment claim");
+
+            registry.GetComponent<NPCCombatComponent>(medic)->targetVisible = true;
+            CrewTaskCoordinator::Update(registry, 2.5);
+            Expect(registry.GetComponent<CrewMemberComponent>(medic)->assignedTask == INVALID_ENTITY &&
+                !registry.HasComponent<CrewTaskClaimComponent>(patient),
+                "combat medic releases care assignment while facing an enemy");
+            registry.GetComponent<NPCCombatComponent>(medic)->targetVisible = false;
+            CrewTaskCoordinator::Update(registry, 2.75);
+            Expect(registry.GetComponent<CrewMemberComponent>(medic)->assignedTask == patient,
+                "combat medic resumes care after immediate threat ends");
+
+            registry.GetComponent<CharacterVitalsComponent>(patient)->health = 100.0f;
+            CrewTaskCoordinator::Update(registry, 3.0);
+            Expect(registry.GetComponent<CrewMemberComponent>(medic)->assignedTask == equipment &&
+                !registry.HasComponent<CrewTaskClaimComponent>(patient),
+                "completed medical assignment releases patient and resumes repair work");
+        }
+
+        {
+            ECSRegistry registry;
+            const Entity helper = registry.CreateEntity();
+            const Entity patient = registry.CreateEntity();
+            registry.AddComponent<ActiveComponent>(helper, ActiveComponent{});
+            registry.AddComponent<NPCComponent>(helper, NPCComponent{});
+            registry.AddComponent<NpcBrainComponent>(helper, NpcBrainComponent{});
+            registry.AddComponent<CrewMemberComponent>(helper, CrewMemberComponent{});
+            registry.AddComponent<FactionComponent>(helper, FactionComponent{});
+            registry.AddComponent<CharacterVitalsComponent>(helper, CharacterVitalsComponent{});
+            registry.AddComponent<TransformComponent>(helper, TransformComponent{});
+            registry.AddComponent<ActiveComponent>(patient, ActiveComponent{});
+            registry.AddComponent<FactionComponent>(patient, FactionComponent{});
+            registry.AddComponent<TransformComponent>(patient, TransformComponent{});
+            CharacterVitalsComponent wounded;
+            wounded.health = 80.0f;
+            wounded.bleedingRate = 1.0f;
+            wounded.body.ApplyDamage(CharacterBodyPart::LeftLeg, 12.0f, 100.0f);
+            registry.AddComponent<CharacterVitalsComponent>(patient, wounded);
+
+            CrewTaskCoordinator::Update(registry, 1.0);
+            Expect(registry.GetComponent<CrewMemberComponent>(helper)->assignedTask == patient,
+                "free crew member receives a bleeding ally for first aid");
+            PlayerVitalsSystem::Update(registry, 1.0f);
+            Expect(registry.GetComponent<CharacterVitalsComponent>(patient)->health == 79.0f,
+                "active bleeding drains patient HP over time");
+            Expect(!MedicalTreatment::ApplyFirstAid(registry, helper, patient, 1.0f),
+                "first aid requires time beside the patient");
+            Expect(MedicalTreatment::ApplyFirstAid(registry, helper, patient, 1.0f) &&
+                registry.GetComponent<CharacterVitalsComponent>(patient)->bleedingRate == 0.0f &&
+                registry.GetComponent<CharacterVitalsComponent>(patient)->health == 79.0f &&
+                registry.GetComponent<CharacterVitalsComponent>(patient)->body.Damage(
+                    CharacterBodyPart::LeftLeg) == 12.0f,
+                "first aid stops bleeding without healing HP or a leg injury");
+            CrewTaskCoordinator::Update(registry, 2.0);
+            Expect(registry.GetComponent<CrewMemberComponent>(helper)->assignedTask != patient,
+                "ordinary crew member releases the patient after bandaging");
+
+            registry.GetComponent<CrewMemberComponent>(helper)->role = CrewRole::Medic;
+            const bool finished = MedicalTreatment::ApplyMedicTreatment(
+                registry, helper, patient, 1.0f, 1.0f);
+            Expect(!finished &&
+                registry.GetComponent<CharacterVitalsComponent>(patient)->health > 79.0f &&
+                registry.GetComponent<CharacterVitalsComponent>(patient)->body.Damage(
+                    CharacterBodyPart::LeftLeg) < 12.0f,
+                "medic restores HP and local injury after bleeding is stopped");
+
+            const Entity player = registry.CreateEntity();
+            registry.AddComponent<ActiveComponent>(player, ActiveComponent{});
+            registry.AddComponent<TransformComponent>(player, TransformComponent{});
+            CharacterVitalsComponent playerVitals;
+            playerVitals.bleedingRate = 1.0f;
+            registry.AddComponent<CharacterVitalsComponent>(player, playerVitals);
+            Expect(MedicalTreatment::ApplyFirstAid(registry, player, player, 2.0f) &&
+                registry.GetComponent<CharacterVitalsComponent>(player)->bleedingRate == 0.0f,
+                "player can bandage their own wound");
+        }
+
         NPCCombatComponent meleeRange;
+        {
+            ECSRegistry playRegistry;
+            const Entity npc = playRegistry.CreateEntity();
+            const Entity enemy = playRegistry.CreateEntity();
+            playRegistry.AddComponent<NPCComponent>(npc, NPCComponent{});
+            TransformComponent placed{};
+            placed.position = {7.0f, 3.0f, -4.0f};
+            playRegistry.AddComponent<TransformComponent>(npc, placed);
+            NpcBrainComponent brain{};
+            brain.state = NpcState::TakingCover;
+            brain.wanderTarget = {-12.0f, 3.0f, 2.0f};
+            brain.wanderTargetValid = true;
+            brain.squadAssistActive = true;
+            brain.detectionRange = 42.0f;
+            playRegistry.AddComponent<NpcBrainComponent>(npc, brain);
+            NPCCombatComponent combat{};
+            combat.targetEntity = enemy;
+            combat.hasLastKnownPosition = true;
+            combat.lastKnownPosition = {-12.0f, 3.0f, 2.0f};
+            combat.seeRange = 29.0f;
+            playRegistry.AddComponent<NPCCombatComponent>(npc, combat);
+            NpcTacticalComponent tactical{};
+            tactical.role = NpcSquadRole::Flanker;
+            tactical.dynamicCoverActive = true;
+            tactical.coverPosition = {-12.0f, 3.0f, 2.0f};
+            tactical.squadId = 8;
+            playRegistry.AddComponent<NpcTacticalComponent>(npc, tactical);
+            NpcPlaySessionReset::Run(playRegistry);
+            const auto* resetBrain = playRegistry.GetComponent<NpcBrainComponent>(npc);
+            const auto* resetCombat = playRegistry.GetComponent<NPCCombatComponent>(npc);
+            const auto* resetTactical = playRegistry.GetComponent<NpcTacticalComponent>(npc);
+            Expect(resetBrain->state == NpcState::Idle && !resetBrain->wanderTargetValid &&
+                !resetBrain->squadAssistActive && resetBrain->detectionRange == 42.0f &&
+                resetCombat->targetEntity == INVALID_ENTITY &&
+                !resetCombat->hasLastKnownPosition && resetCombat->seeRange == 29.0f &&
+                resetTactical->role == NpcSquadRole::None &&
+                !resetTactical->dynamicCoverActive && resetTactical->squadId == 8 &&
+                playRegistry.GetComponent<TransformComponent>(npc)->position.x == 7.0f,
+                "new Play session clears old NPC orders but keeps authored settings and placement");
+        }
+        {
+            // После прохождения точки подхода NPC не должен получать приказ
+            // вернуться к ней из середины открытого дверного проёма.
+            const DirectX::XMFLOAT3 door{0.0f, 0.0f, 0.0f};
+            const DirectX::XMFLOAT3 exit{0.0f, 0.0f, 2.0f};
+            const auto approach = NpcDoorwayGeometry::MakeApproach(
+                door, exit, 1.0f);
+            const float approachProgress =
+                NpcDoorwayGeometry::ProgressAlongExitAxis(
+                    approach.position, door, exit, approach.exitLength);
+            const float beforeApproach =
+                NpcDoorwayGeometry::ProgressAlongExitAxis(
+                    {0.0f, 0.0f, -1.0f}, door, exit, approach.exitLength);
+            const float insideDoor =
+                NpcDoorwayGeometry::ProgressAlongExitAxis(
+                    {0.0f, 0.0f, -0.2f}, door, exit, approach.exitLength);
+            Expect(beforeApproach < approachProgress &&
+                approachProgress < insideDoor,
+                "door approach stops pulling NPC backward once it enters the doorway");
+        }
         {
             WeaponComponent standing, moving;
             WeaponFiringRules::CommitShot(standing, WeaponFiringRules::MotionMultiplier(standing, false));
@@ -364,6 +732,15 @@ int main()
         cornerContact.TickTargetObservation(0.4f);
         Expect(!cornerContact.IsRecheckingContact() && cornerContact.hasLastKnownPosition,
             "expired contact recheck enables normal search at the last known point");
+        NPCCombatComponent playerFlankMemory;
+        playerFlankMemory.recentPlayerThreat = 42;
+        playerFlankMemory.recentPlayerThreatTime = 0.5f;
+        playerFlankMemory.TickTargetObservation(0.25f);
+        Expect(playerFlankMemory.recentPlayerThreat == 42,
+            "a recently seen player remains a flank threat during short occlusion");
+        playerFlankMemory.TickTargetObservation(0.25f);
+        Expect(playerFlankMemory.recentPlayerThreat == INVALID_ENTITY,
+            "old player flank memory expires without refreshed personal sight");
         cornerContact.ObserveReload(true);
         cornerContact.ObserveReload(false);
         Expect(cornerContact.observedReloadTime == 0.0f,
@@ -669,6 +1046,8 @@ int main()
 
         ECSRegistry inventoryRegistry;
         const Entity inventoryOwner = inventoryRegistry.CreateEntity();
+        auto& items = inventoryRegistry.Context<ItemRegistry>();
+        auto& stores = inventoryRegistry.Context<ContainerRegistry>();
         std::array<Entity, 4> testWeapons{};
         for (Entity& weapon : testWeapons)
         {
@@ -679,20 +1058,37 @@ int main()
 
         Expect(InventorySystem::EnsureInventory(
             inventoryRegistry, inventoryOwner) != nullptr,
-            "inventory creates a fixed three-slot container for a valid owner");
+            "inventory creates storage for a valid owner");
         for (std::size_t slot = 0; slot < InventoryComponent::SlotCount; ++slot)
         {
             const InventoryOperation pickup = InventorySystem::PickupWeapon(
-                inventoryRegistry, inventoryOwner, testWeapons[slot]);
+                inventoryRegistry, inventoryOwner, testWeapons[slot], slot, false);
             Expect(pickup && pickup.slot == slot,
                 "inventory stores a weapon in the next available slot");
         }
-        Expect(
-            InventorySystem::PickupWeapon(
-                inventoryRegistry,
-                inventoryOwner,
-                testWeapons.back()).status == InventoryStatus::InventoryFull,
-            "inventory refuses a fourth weapon without losing the world item");
+        const auto fourth = InventorySystem::PickupWeapon(
+            inventoryRegistry, inventoryOwner, testWeapons.back(), InventorySystem::AnySlot, false);
+        auto& pack = *inventoryRegistry.GetComponent<InventoryComponent>(inventoryOwner);
+        Expect(fourth && fourth.slot == InventoryComponent::InvalidSlot &&
+            pack.Contains(stores, testWeapons.back()) && pack.GetItemCount(stores) == 4,
+            "a full quick bar does not limit cargo");
+        Expect(InventorySystem::AddContainer(pack, stores, "Vest", 2), "attach vest");
+        const auto vestID = pack.containerIDs.back();
+        Expect(!pack.AttachContainer(stores, vestID) &&
+            InventorySystem::Move(pack, stores, pack.Locate(stores, testWeapons[1]), {vestID, 1}) &&
+            pack.GetItem(1) == testWeapons[1] && !InventorySystem::RemoveContainer(pack, stores, vestID),
+            "bindings follow a moved weapon and occupied containers cannot be removed");
+        EquipmentInstance sample{};
+        sample.definitionID = 31;
+        sample.damageID = 44;
+        auto sampleID = items.Create(sample);
+        Expect(!InventorySystem::ExchangeItem(pack, stores, items, {vestID, 1}, sampleID) &&
+            InventorySystem::ExchangeItem(pack, stores, items, {vestID, 0}, sampleID) && sampleID == INVALID_ITEM_ID,
+            "a value item cannot overwrite a weapon");
+        InventorySystem::Sanitize(inventoryRegistry, inventoryOwner);
+        Expect(InventorySystem::ExchangeItem(pack, stores, items, {vestID, 0}, sampleID) &&
+            items.Get(sampleID) && items.Get(sampleID)->definitionID == 31 && items.Get(sampleID)->damageID == 44,
+            "value state survives weapon cleanup");
 
         const InventoryOperation selected = InventorySystem::SelectSlot(
             inventoryRegistry, inventoryOwner, 1);
@@ -710,9 +1106,470 @@ int main()
             inventoryRegistry.GetComponent<EquippedWeaponComponent>(inventoryOwner);
         Expect(dropped && inventoryAfterDrop &&
             inventoryAfterDrop->GetItem(1) == INVALID_ENTITY &&
-            equippedAfterDrop && equippedAfterDrop->weapon == testWeapons[0] &&
+            equippedAfterDrop && equippedAfterDrop->weapon == INVALID_ENTITY &&
             !inventoryRegistry.HasComponent<WeaponOwnerComponent>(testWeapons[1]),
-            "dropping a weapon clears ownership and selects the next stored rifle");
+            "dropping a weapon clears ownership and empties hands");
+
+        Expect(InventorySystem::RemoveContainer(pack, stores, vestID) &&
+            InventorySystem::BindShortcut(inventoryRegistry, inventoryOwner, 0, pack.Locate(stores, testWeapons[3])) &&
+            pack.Contains(stores, testWeapons[0]) && pack.GetItem(0) == testWeapons[3] &&
+            equippedAfterDrop->weapon == INVALID_ENTITY, "rebinding never drops a stored item");
+        Expect(InventorySystem::BindShortcut(inventoryRegistry, inventoryOwner, 0, {}) &&
+            pack.Contains(stores, testWeapons[3]) && pack.GetActiveItem() == INVALID_ENTITY,
+            "clearing a shortcut leaves the weapon stored");
+        nlohmann::json cargoRecord;
+        InventoryJson::Write(cargoRecord, pack, stores, items);
+        auto restoredPack = InventoryJson::Read(cargoRecord, stores, items);
+        Expect(restoredPack.pocketsID != pack.pocketsID &&
+            restoredPack.Locate(stores, restoredPack.shortcuts[2]).container == restoredPack.pocketsID,
+            "loading translates shortcut addresses into new pockets");
+        InventoryJson::RemapWeapons(restoredPack, stores, items, [](Entity id) { return id + 100u; });
+        Expect(restoredPack.GetItem(2) == testWeapons[2] + 100u &&
+            restoredPack.Contains(stores, testWeapons[3] + 100u) && restoredPack.GetItemCount(stores) == 3,
+            "save roundtrip includes unbound weapons and remaps cargo");
+        // Legacy local containers used 0 for pockets. A bad shortcut must not
+        // resolve to an unrelated live container with the same numeric ID.
+        auto oldCargo = cargoRecord;
+        oldCargo.erase("inventory_pockets");
+        oldCargo["inventory_containers"][0]["id"] = 0;
+        oldCargo["inventory_shortcuts"][2][0] = 0;
+        oldCargo["inventory_shortcuts"][0] = {pack.pocketsID, 0};
+        oldCargo["inventory_containers"].push_back(cargoRecord.at("inventory_containers").at(0));
+        oldCargo["inventory_containers"][1]["id"] = 0;
+        auto converted = InventoryJson::Read(oldCargo, stores, items);
+        Expect(converted.containerIDs.size() == 1 && converted.shortcuts[0].IsEmpty() &&
+            converted.GetItem(2) == testWeapons[2] && converted.Capacity(stores) == 6,
+            "legacy pockets remap once and stale shortcuts are discarded");
+        InventoryComponent emptyInventory;
+        Expect(emptyInventory.EnsurePockets(stores) && emptyInventory.EnsurePockets(stores) &&
+            emptyInventory.containerIDs.size() == 1 && stores.Destroy(emptyInventory.pocketsID) &&
+            emptyInventory.EnsurePockets(stores) && emptyInventory.containerIDs.size() == 1 &&
+            emptyInventory.Capacity(stores) == 6, "pockets are unique and stale generations recover");
+        auto legacyPack = InventoryJson::Read({{"inventory_slots", {19, INVALID_ENTITY, 42}},
+            {"inventory_active_slot", 2}}, stores, items);
+        Expect(legacyPack.GetActiveItem() == 42 && legacyPack.GetItemCount(stores) == 2 &&
+            legacyPack.GetItem(1) == INVALID_ENTITY, "legacy links become cargo and shortcuts");
+        while (pack.FindFreeCell(stores) != InventoryAddress{})
+        {
+            EquipmentInstance filler{};
+            filler.definitionID = 22;
+            auto fillerID = items.Create(filler);
+            if (!InventorySystem::ExchangeItem(pack, stores, items, pack.FindFreeCell(stores), fillerID)) break;
+        }
+        Expect(InventorySystem::PickupWeapon(inventoryRegistry, inventoryOwner, testWeapons[1], InventorySystem::AnySlot, false).status ==
+            InventoryStatus::InventoryFull && !inventoryRegistry.HasComponent<WeaponOwnerComponent>(testWeapons[1]),
+            "only actual cargo capacity blocks pickup");
+
+        const auto unboundDrop = InventorySystem::DropItem(inventoryRegistry, inventoryOwner, testWeapons[3]);
+        Expect(unboundDrop && unboundDrop.slot == InventoryComponent::InvalidSlot &&
+            !pack.Contains(stores, testWeapons[3]) && pack.GetItem(2) == testWeapons[2],
+            "drop an unbound item without disturbing another shortcut");
+        const auto beforeMove = pack.GetItemCount(stores);
+        const auto originalWeaponAddress = pack.Locate(stores, testWeapons[2]);
+        const auto valueAddress = InventoryAddress{pack.pocketsID, 1};
+        Expect(InventorySystem::GetInstance(pack, stores, items, originalWeaponAddress) == nullptr &&
+            InventorySystem::GetInstance(pack, stores, items, valueAddress) &&
+            InventorySystem::Move(pack, stores, valueAddress, originalWeaponAddress) &&
+            pack.GetItem(2) == testWeapons[2] && pack.Locate(stores, testWeapons[2]) == valueAddress &&
+            pack.GetItemCount(stores) == beforeMove, "swap weapon and value without copying or losing a binding");
+        const auto* afterSwap = InventorySystem::GetInstance(pack, stores, items, originalWeaponAddress);
+        Expect(afterSwap && afterSwap->definitionID == 22 &&
+            !InventorySystem::Move(pack, stores, valueAddress, {999, 42}),
+            "invalid move leaves the contents untouched");
+        InventoryJson::Write(cargoRecord, pack, stores, items);
+        auto roundtrip = InventoryJson::Read(cargoRecord, stores, items);
+        const auto* afterSave = InventorySystem::GetInstance(roundtrip, stores, items, {roundtrip.pocketsID, originalWeaponAddress.cell});
+        Expect(afterSave && afterSave->definitionID == 22 && roundtrip.GetItem(2) == testWeapons[2],
+            "mixed storage roundtrips through scene JSON");
+        inventoryRegistry.DestroyEntity(testWeapons[2]);
+        InventorySystem::Sanitize(inventoryRegistry, inventoryOwner);
+        Expect(pack.shortcuts[2].IsEmpty() && pack.Resolve(stores, valueAddress)->IsEmpty(),
+            "a destroyed weapon releases both cargo and shortcut");
+
+        // A held rifle occupies no cargo cell, even when its shortcut remains visible.
+        auto& world = inventoryRegistry;
+        const auto actor = world.CreateEntity();
+        const auto rifle = world.CreateEntity();
+        const auto pistol = world.CreateEntity();
+        world.AddComponent<WeaponComponent>(rifle, WeaponComponent{});
+        world.AddComponent<WeaponComponent>(pistol, WeaponComponent{});
+        const auto picked = InventorySystem::PickupWeapon(world, actor, rifle);
+        auto& gear = *world.GetComponent<InventoryComponent>(actor);
+        const auto* hands = world.GetComponent<HandsComponent>(actor);
+        Expect(picked && hands && hands->Weapon() == rifle && gear.GetItemCount(stores) == 0 &&
+            gear.GetItem(0) == rifle && !gear.Contains(stores, rifle), "hands free the original cell");
+        Expect(InventorySystem::PickupWeapon(world, actor, rifle).status == InventoryStatus::AlreadyStored,
+            "a held weapon cannot be duplicated by pickup");
+        Expect(InventorySystem::PickupWeapon(world, actor, pistol, 1, false) &&
+            gear.GetItemCount(stores) == 1, "other weapons stay in storage");
+        for (auto& cell : stores.Get(gear.pocketsID)->cells)
+            if (cell.IsEmpty()) cell.value = items.Create(sample);
+        Expect(InventorySystem::StowHands(world, actor).status == InventoryStatus::InventoryFull &&
+            hands->Weapon() == rifle && gear.GetItem(0) == rifle,
+            "stow fails atomically when storage is full");
+        Expect(InventorySystem::SelectSlot(world, actor, 1) && hands->Weapon() == pistol &&
+            gear.Contains(stores, rifle) && gear.GetItem(0) == rifle && gear.GetItem(1) == pistol &&
+            gear.GetItemCount(stores) == gear.Capacity(stores), "full inventory permits a direct swap");
+        nlohmann::json savedHands;
+        InventoryJson::Write(savedHands, gear, stores, items, hands);
+        HandsComponent loadedHands;
+        auto loadedGear = InventoryJson::Read(savedHands, stores, items, &loadedHands);
+        InventoryJson::RemapWeapons(loadedGear, stores, items, [](Entity e) { return e + 100; }, &loadedHands);
+        Expect(loadedHands.Weapon() == pistol + 100 && loadedGear.GetItem(1) == pistol + 100 &&
+            !loadedGear.Contains(stores, pistol + 100), "remap held weapon once after loading");
+        Expect(InventorySystem::BindShortcut(world, actor, 1, {}) &&
+            hands->Weapon() == pistol && gear.GetItem(1) == INVALID_ENTITY,
+            "unlinking does not remove a held weapon");
+        Expect(InventorySystem::DropActive(world, actor) && hands->IsEmpty() &&
+            !world.HasComponent<WeaponOwnerComponent>(pistol), "drop an unbound held weapon");
+
+
+        const auto bagID = stores.Create("Bag", 1);
+        stores.Get(bagID)->cells.front().value = pistol;
+        Expect(gear.AttachContainer(stores, bagID) &&
+            InventorySystem::BindShortcut(world, actor, 1, {bagID, 0}) &&
+            InventorySystem::SelectSlot(world, actor, 1) &&
+            stores.Get(bagID)->Used() == 0, "take from an attached container");
+        Expect(gear.DetachContainer(bagID) && hands->Weapon() == pistol &&
+            gear.GetItem(1) == pistol && world.GetComponent<EquippedWeaponComponent>(actor)->weapon == pistol,
+            "detaching backpack does not remove a held weapon");
+        Expect(InventorySystem::StowHands(world, actor).status == InventoryStatus::InventoryFull &&
+            gear.AttachContainer(stores, bagID) && InventorySystem::StowHands(world, actor) &&
+            gear.GetItem(1) == pistol && hands->IsEmpty(), "stow into accessible storage only");
+        EquipmentInstance backpack{};
+        backpack.definitionID = 33;
+        backpack.containerID = bagID;
+        auto backpackID = items.Create(backpack);
+        gear.DetachContainer(bagID);
+        Expect(InventorySystem::HoldItem(world, actor, backpackID, HandGrip::Both) && backpackID == INVALID_ITEM_ID &&
+            hands->OccupiedHands() == 2 && InventorySystem::SelectSlot(world, actor, 0).status ==
+            InventoryStatus::HandsBusy && gear.Contains(stores, rifle), "a carried bag blocks automatic stow");
+        InventoryJson::Write(savedHands, gear, stores, items, hands);
+        auto loadedCarrier = InventoryJson::Read(savedHands, stores, items, &loadedHands);
+        InventoryJson::RemapWeapons(loadedCarrier, stores, items, [](Entity id) { return id + 100; }, &loadedHands);
+        const auto* carried = items.Get(loadedHands.held.Item());
+        const auto* contents = carried ? stores.Get(carried->containerID) : nullptr;
+        Expect(contents && contents->id != bagID && contents->cells[0].Weapon() == pistol + 100 &&
+            !loadedCarrier.Resolve(stores, {contents->id, 0}) && stores.Get(bagID)->cells[0].Weapon() == pistol,
+            "held bag roundtrip preserves contents without granting cargo access");
+        Expect(InventorySystem::ReleaseItem(world, actor, backpackID) &&
+            items.Get(backpackID) && items.Get(backpackID)->containerID == bagID && stores.Get(bagID)->Used() == 1 && hands->IsEmpty(),
+            "hand-off preserves the backpack and its contents");
+
+        const auto freeAddress = InventoryAddress{gear.pocketsID, 0};
+        Expect(!InventorySystem::ExchangeItem(gear, stores, items, freeAddress, backpackID) &&
+            items.Get(backpackID) && items.Get(backpackID)->containerID == bagID, "a carried container cannot be nested in cargo");
+        EquipmentInstance tool{};
+        tool.definitionID = 34;
+        tool.durability = .25f;
+        auto toolID = items.Create(tool);
+        Expect(InventorySystem::HoldItem(world, actor, toolID, HandGrip::One, true) &&
+            hands->OccupiedHands() == 1 && toolID == INVALID_ITEM_ID &&
+            !InventorySystem::ReleaseItem(world, actor, backpackID) &&
+            InventorySystem::ReleaseItem(world, actor, toolID) && items.Get(toolID) && items.Get(toolID)->durability == .25f,
+            "one-handed item keeps its condition and cannot overwrite a destination");
+
+        // A shortcut identifies an instance, even when two items look identical.
+        {
+            ECSRegistry game;
+            const auto player = game.CreateEntity();
+            auto& cargo = game.Context<ContainerRegistry>();
+            auto& things = game.Context<ItemRegistry>();
+            auto& inv = *InventorySystem::EnsureInventory(game, player);
+            auto& equipped = *game.GetComponent<EquipmentComponent>(player);
+            auto& grip = *game.GetComponent<HandsComponent>(player);
+            EquipmentRegistry definitions;
+            EquipmentDefinition shirtDef{};
+            shirtDef.name = "Shirt";
+            shirtDef.slot = EquipmentSlot::Torso;
+            shirtDef.maxDurability = 100.f;
+            EquipmentInstance shirt{};
+            shirt.definitionID = definitions.Register(shirtDef);
+            const auto a = things.Create(shirt);
+            shirt.durability = .25f;
+            const auto b = things.Create(shirt);
+            const InventoryAddress one{inv.pocketsID, 0}, two{inv.pocketsID, 1};
+            inv.Resolve(cargo, one)->value = a;
+            inv.Resolve(cargo, two)->value = b;
+            Expect(InventorySystem::BindShortcut(game, player, 0, two) &&
+                InventorySystem::Move(inv, cargo, one, two) &&
+                InventorySystem::SelectSlot(game, player, 0) && grip.held.Item() == b &&
+                inv.Resolve(cargo, two)->Item() == a && inv.activeSlot == 0,
+                "quick key follows an instance instead of a cell or definition");
+            Expect(InventorySystem::StowHands(game, player) &&
+                InventorySystem::EquipFromInventory(inv, cargo, equipped, definitions, things, one) &&
+                equipped.GetSlot(EquipmentSlot::Torso).Item() == b &&
+                InventorySystem::SelectSlot(game, player, 0) && grip.held.Item() == b &&
+                equipped.GetSlot(EquipmentSlot::Torso).IsEmpty(),
+                "item shortcut follows the same ID through equipment and hands");
+            Expect(InventorySystem::StowHands(game, player) &&
+                InventorySystem::BindShortcut(game, player, 1, two) &&
+                InventorySystem::SelectSlot(game, player, 1), "select second value item");
+            const auto gun = game.CreateEntity();
+            game.AddComponent<WeaponComponent>(gun, WeaponComponent{});
+            Expect(InventorySystem::PickupWeapon(game, player, gun, 2, false) &&
+                InventorySystem::SelectSlot(game, player, 2) &&
+                InventorySystem::StowToEquipment(game, player, EquipmentSlot::PrimaryWeapon) &&
+                grip.IsEmpty() && inv.activeSlot == inv.InvalidSlot && inv.GetItem(2) == gun &&
+                InventorySystem::SelectSlot(game, player, 2) && grip.Weapon() == gun &&
+                inv.activeSlot == 2, "weapon key works on sling and in hands");
+            Expect(InventorySystem::StowToEquipment(game, player, EquipmentSlot::PrimaryWeapon) &&
+                InventorySystem::SelectSlot(game, player, 1), "prepare mixed save");
+            nlohmann::json save;
+            InventoryJson::Write(save, inv, cargo, things, &grip, &equipped);
+            HandsComponent loadedGrip;
+            EquipmentComponent loadedWear;
+            auto loaded = InventoryJson::Read(save, cargo, things, &loadedGrip, &loadedWear);
+            InventoryJson::RemapWeapons(loaded, cargo, things, [](Entity x) { return x + 17u; },
+                &loadedGrip, &loadedWear);
+            const auto loadedID = loaded.shortcuts[0].Item();
+            Expect(loadedID != b && things.Get(loadedID) && things.Get(loadedID)->durability == .25f &&
+                loaded.Locate(cargo, loaded.shortcuts[0]) != InventoryAddress{} &&
+                loaded.shortcuts[1] == loadedGrip.held && loadedGrip.held.Item() != a &&
+                loaded.GetItem(2) == gun + 17 && loadedWear.GetSlot(EquipmentSlot::PrimaryWeapon).Weapon() == gun + 17,
+                "rebuild item, held and equipment keys after save/load with new IDs");
+            Expect(things.Destroy(b), "destroy bound instance");
+            const auto replacement = things.Create(shirt);
+            Expect(replacement != b && !InventorySystem::SelectSlot(game, player, 0) &&
+                grip.held.Item() == a && inv.shortcuts[0].IsEmpty() && inv.Resolve(cargo, one)->IsEmpty(),
+                "stale key never selects a reused index or stows the held item");
+            const auto detached = cargo.Create("Detached", 1);
+            cargo.Get(detached)->cells[0].value = replacement;
+            Expect(inv.AttachContainer(cargo, detached) &&
+                InventorySystem::BindShortcut(game, player, 0, {detached, 0}) && inv.DetachContainer(detached) &&
+                !InventorySystem::SelectSlot(game, player, 0) && inv.shortcuts[0].IsEmpty() &&
+                grip.held.Item() == a && cargo.Get(detached)->cells[0].Item() == replacement,
+                "key cannot reach a detached container");
+        }
+
+        {
+            ECSRegistry game;
+            const auto spawnActor = game.CreateEntity();
+            auto& defs = game.Context<EquipmentRegistry>();
+            EquipmentDefinition shirt{};
+            shirt.name = "Shirt"; shirt.maxDurability = 100.f; shirt.meshName = "DX_Shirt";
+            const auto shirtID = defs.Register(shirt);
+            auto bag = shirt;
+            bag.name = "Pack"; bag.slot = EquipmentSlot::Backpack; bag.storageCapacity = 8;
+            const auto spawnBagID = defs.Register(bag);
+            EquipmentRegistry loaded;
+            auto data = InventoryJson::WriteCatalog(defs);
+            Expect(InventoryJson::ReadCatalog(data, loaded) && loaded.Count() == 2 &&
+                loaded.Get(shirtID)->meshName == "DX_Shirt" && loaded.Get(spawnBagID)->storageCapacity == 8,
+                "catalog preserves item references and mesh names");
+            data[0]["slot"] = 99;
+            Expect(!InventoryJson::ReadCatalog(data, loaded) && loaded.Count() == 2, "reject broken catalog without remapping IDs");
+            using D = ItemSpawn::Destination;
+            using L = InventorySystem::Location;
+            game.AddComponent<EquipmentVisualComponent>(spawnActor, EquipmentVisualComponent{});
+            auto& mask = *game.GetComponent<EquipmentVisualComponent>(spawnActor);
+            mask.Show(31); mask.Show(32); mask.Show(0); mask.Hide(0);
+            Expect(mask.IsVisible(31) && !mask.IsVisible(32) && !mask.IsVisible(0), "garment mask boundaries");
+            mask.dirty = false;
+            Expect(ItemSpawn::Give(game, spawnActor, {shirtID, .4f}, D::Worn) && mask.dirty &&
+                !ItemSpawn::Give(game, spawnActor, {shirtID}, D::Worn), "equip from catalog only into an empty slot");
+            mask.dirty = false;
+            Expect(InventorySystem::Transfer(game, spawnActor, L::Worn(EquipmentSlot::Torso), L::Held()) &&
+                mask.dirty && game.Context<ItemRegistry>().Get(game.GetComponent<HandsComponent>(spawnActor)->held.Item())->durability == .4f,
+                "taking worn item invalidates visibility and keeps condition");
+            Expect(!ItemSpawn::Give(game, spawnActor, {spawnBagID}, D::Hands) &&
+                !ItemSpawn::Give(game, spawnActor, {spawnBagID}, D::Cargo) &&
+                !ItemSpawn::Give(game, spawnActor, {spawnBagID, 0.f}, D::Worn) &&
+                ItemSpawn::Give(game, spawnActor, {spawnBagID}, D::Worn) &&
+                ItemSpawn::Give(game, spawnActor, {shirtID}, D::Cargo), "spawn respects hands, storage and backpack rules");
+        }
+
+        {
+            ECSRegistry pickupWorld;
+            const auto collector = pickupWorld.CreateEntity();
+            const auto parcel = pickupWorld.CreateEntity();
+            EquipmentDefinition type{};
+            type.name = "Gloves"; type.slot = EquipmentSlot::Hands; type.maxDurability = 50;
+            const auto typeID = pickupWorld.Context<EquipmentRegistry>().Register(type);
+            pickupWorld.AddComponent<ActiveComponent>(parcel, ActiveComponent{});
+            pickupWorld.AddComponent<InteractionComponent>(parcel, InteractionComponent{});
+            EquipmentInstance originalGloves{};
+            originalGloves.definitionID = typeID;
+            originalGloves.durability = .6f;
+            originalGloves.wetness = .9f;
+            originalGloves.dirt = .3f;
+            originalGloves.damageID = 17;
+            const auto glovesID = pickupWorld.Context<ItemRegistry>().Create(originalGloves);
+            pickupWorld.AddComponent<ItemPickupComponent>(parcel, ItemPickupComponent{glovesID});
+            EventQueue inputs;
+            inputs.Emit(InteractionEvent{collector, parcel});
+            WeaponPickupSystem pickups;
+            ItemSpawn::Give(pickupWorld, collector, {typeID}, ItemSpawn::Destination::Hands);
+            pickups.Update(pickupWorld, collector, inputs, .01f);
+            Expect(!pickups.GetFeedback().success && pickupWorld.HasComponent<ActiveComponent>(parcel) &&
+                pickupWorld.HasComponent<ItemPickupComponent>(parcel), "occupied hands leave pickup in scene");
+            using Loc = InventorySystem::Location;
+            InventorySystem::Transfer(pickupWorld, collector, Loc::Held(), Loc::Worn(type.slot));
+            pickups.Update(pickupWorld, collector, inputs, .01f);
+            const auto collected = pickupWorld.GetComponent<HandsComponent>(collector)->held.Item();
+            const auto* collectedData = pickupWorld.Context<ItemRegistry>().Get(collected);
+            Expect(pickups.GetFeedback().success && collected == glovesID && collectedData && collectedData->durability == .6f &&
+                collectedData->dirt == .3f && collectedData->wetness == .9f && collectedData->damageID == 17 &&
+                !pickupWorld.HasComponent<ActiveComponent>(parcel) && !pickupWorld.HasComponent<ItemPickupComponent>(parcel)
+                && !pickupWorld.HasComponent<InteractionComponent>(parcel), "take authored pickup once into hands");
+            Expect(!ItemSpawn::MoveToWorld(pickupWorld, collector, INVALID_ENTITY) &&
+                pickupWorld.GetComponent<HandsComponent>(collector)->held.Item() == glovesID,
+                "failed placement leaves original item in hands");
+            const auto onFloor = pickupWorld.CreateEntity();
+            pickupWorld.AddComponent<ItemPickupComponent>(onFloor, ItemPickupComponent{});
+            pickupWorld.AddComponent<ActiveComponent>(onFloor, ActiveComponent{});
+            auto* collectorInv = pickupWorld.GetComponent<InventoryComponent>(collector);
+            collectorInv->shortcuts[0].value = glovesID;
+            Expect(ItemSpawn::MoveToWorld(pickupWorld, collector, onFloor) &&
+                collectorInv->shortcuts[0].IsEmpty() && pickupWorld.GetComponent<HandsComponent>(collector)->IsEmpty() &&
+                pickupWorld.GetComponent<ItemPickupComponent>(onFloor)->itemID == glovesID,
+                "drop keeps the same ID and clears the previous shortcut");
+            const auto receiver = pickupWorld.CreateEntity();
+            EventQueue nextInput;
+            nextInput.Emit(InteractionEvent{receiver, onFloor});
+            pickups.Update(pickupWorld, receiver, nextInput, .01f);
+            Expect(pickupWorld.GetComponent<HandsComponent>(receiver)->held.Item() == glovesID,
+                "another owner picks up the original instance");
+            pickups.Update(pickupWorld, collector, inputs, .01f);
+            Expect(pickupWorld.GetComponent<HandsComponent>(collector)->IsEmpty(), "replaying interaction cannot duplicate pickup");
+        }
+
+        {
+            TransformComponent dropOrigin{};
+            dropOrigin.position = {10.f, 0.f, 5.f};
+            dropOrigin.scale = {3.f, 3.f, 3.f};
+            DirectX::XMFLOAT3 place{}, throwVelocity{};
+            Expect(ItemDropSystem::CalculateDrop(dropOrigin, place, throwVelocity) &&
+                std::abs(place.z - 4.3f) < .001f && std::abs(place.y - 1.2f) < .001f &&
+                std::abs(throwVelocity.z + 1.f) < .001f, "drop faces character front and ignores scale");
+            dropOrigin.rotation.y = -DirectX::XM_PIDIV2;
+            Expect(ItemDropSystem::CalculateDrop(dropOrigin, place, throwVelocity) &&
+                std::abs(place.x - 10.7f) < .001f && std::abs(place.z - 5.f) < .001f &&
+                std::abs(throwVelocity.x - 1.f) < .001f, "drop follows rotated character");
+            ECSRegistry dropWorld;
+            auto& dropDefs = dropWorld.Context<EquipmentRegistry>();
+            auto& dropItems = dropWorld.Context<ItemRegistry>();
+            auto& dropBags = dropWorld.Context<ContainerRegistry>();
+            const auto carrierID = dropWorld.CreateEntity();
+            EquipmentDefinition packType{};
+            packType.name = "Field pack";
+            packType.slot = EquipmentSlot::Backpack;
+            packType.storageCapacity = 5;
+            packType.maxDurability = 80;
+            const auto packTypeID = dropDefs.Register(packType);
+            Expect(ItemSpawn::Give(dropWorld, carrierID, {packTypeID, .75f}, ItemSpawn::Destination::Worn),
+                "create pack for world handoff");
+            const auto packItem = dropWorld.GetComponent<EquipmentComponent>(carrierID)->GetSlot(EquipmentSlot::Backpack).Item();
+            const auto packStorage = dropItems.Get(packItem)->containerID;
+            EquipmentInstance shirtData{};
+            auto shirtType = packType;
+            shirtType.name = "T-shirt";
+            shirtType.slot = EquipmentSlot::Torso;
+            shirtType.storageCapacity = 0;
+            shirtData.definitionID = dropDefs.Register(shirtType);
+            shirtData.wetness = .8f;
+            const auto shirtItem = dropItems.Create(shirtData);
+            dropBags.Get(packStorage)->cells[3].value = shirtItem;
+            using Place = InventorySystem::Location;
+            const auto packEntity = dropWorld.CreateEntity();
+            dropWorld.AddComponent<ItemPickupComponent>(packEntity, ItemPickupComponent{});
+            dropWorld.AddComponent<ActiveComponent>(packEntity, ActiveComponent{});
+            Expect(InventorySystem::Transfer(dropWorld, carrierID, Place::Worn(EquipmentSlot::Backpack), Place::Held()) &&
+                ItemSpawn::MoveToWorld(dropWorld, carrierID, packEntity) &&
+                dropWorld.GetComponent<ItemPickupComponent>(packEntity)->itemID == packItem &&
+                dropBags.Get(packStorage)->cells[3].Item() == shirtItem, "dropped pack retains its original contents");
+            const auto serializedPack = InventoryJson::WritePickup(packItem, dropItems, dropBags);
+            ItemRegistry freshItems;
+            ContainerRegistry freshBags;
+            // Occupy both old addresses (pockets, pack) to force an actual remap.
+            freshBags.Create("Other", 1);
+            freshBags.Create("Other 2", 1);
+            const auto restoredID = InventoryJson::ReadPickup(serializedPack, freshItems, freshBags);
+            const auto* restoredGroundPack = freshItems.Get(restoredID);
+            const auto* restoredBag = restoredGroundPack ? freshBags.Get(restoredGroundPack->containerID) : nullptr;
+            const auto* restoredShirt = restoredBag ? freshItems.Get(restoredBag->cells.at(3).Item()) : nullptr;
+            Expect(restoredGroundPack && restoredGroundPack->durability == .75f && restoredGroundPack->containerID != packStorage &&
+                restoredShirt && restoredShirt->wetness == .8f, "scene restores detached pack and remaps storage");
+            const auto newCarrier = dropWorld.CreateEntity();
+            EventQueue takePack;
+            takePack.Emit(InteractionEvent{newCarrier, packEntity});
+            WeaponPickupSystem packPickups;
+            packPickups.Update(dropWorld, newCarrier, takePack, .01f);
+            Expect(InventorySystem::Transfer(dropWorld, newCarrier, Place::Held(), Place::Worn(EquipmentSlot::Backpack)) &&
+                dropWorld.GetComponent<InventoryComponent>(newCarrier)->Locate(dropBags, InventoryCell{shirtItem}) ==
+                InventoryAddress{packStorage, 3}, "new wearer has access to the same stored item");
+            const auto legacyID = InventoryJson::ReadPickup({{"definition", packTypeID}, {"durability", .25f}},
+                freshItems, freshBags);
+            Expect(freshItems.Get(legacyID) && freshItems.Get(legacyID)->durability == .25f,
+                "old scene pickup without contents remains readable");
+        }
+
+        // The inventory panel and direct transfers share the same validation.
+        {
+            ECSRegistry game;
+            const auto actorID = game.CreateEntity();
+            auto& inv = *InventorySystem::EnsureInventory(game, actorID);
+            auto& bags = game.Context<ContainerRegistry>();
+            auto& objects = game.Context<ItemRegistry>();
+            auto& catalog = game.Context<EquipmentRegistry>();
+            auto& worn = *game.GetComponent<EquipmentComponent>(actorID);
+            auto& grip = *game.GetComponent<HandsComponent>(actorID);
+            using Where = InventorySystem::Location;
+            auto transfer = [&](Where from, Where to) {
+                return InventorySystem::Transfer(game, actorID, from, to);
+            };
+            const auto heldGun = game.CreateEntity();
+            const auto storedGun = game.CreateEntity();
+            game.AddComponent<WeaponComponent>(heldGun, WeaponComponent{});
+            game.AddComponent<WeaponComponent>(storedGun, WeaponComponent{});
+            InventorySystem::PickupWeapon(game, actorID, heldGun, 0);
+            InventorySystem::PickupWeapon(game, actorID, storedGun, 1, false);
+            const auto pocket = Where::Cargo(inv.Locate(bags, storedGun));
+            const auto sling = Where::Worn(EquipmentSlot::PrimaryWeapon);
+            const auto holster = Where::Worn(EquipmentSlot::Holster);
+            Expect(transfer(pocket, sling) && inv.Resolve(bags, pocket.address)->IsEmpty() &&
+                worn.GetSlot(sling.slot).Weapon() == storedGun && grip.Weapon() == heldGun &&
+                inv.activeSlot == 0 && inv.GetItem(1) == storedGun,
+                "place a stored rifle on the sling without changing occupied hands");
+            Expect(!transfer(sling, holster) && worn.GetSlot(holster.slot).IsEmpty() &&
+                worn.GetSlot(sling.slot).Weapon() == storedGun && grip.Weapon() == heldGun,
+                "reject rifle in pistol holster without changing slots");
+            Expect(transfer(Where::Held(), sling) && grip.Weapon() == storedGun &&
+                worn.GetSlot(sling.slot).Weapon() == heldGun && inv.activeSlot == 1 &&
+                game.GetComponent<EquippedWeaponComponent>(actorID)->weapon == storedGun,
+                "direct sling swap updates the active weapon and shortcut");
+            Expect(transfer(sling, pocket) && transfer(Where::Held(), sling) && grip.IsEmpty(),
+                "return sling weapon to a specific cell and put held weapon on sling");
+
+            EquipmentDefinition shirtType{};
+            shirtType.name = "Shirt";
+            shirtType.slot = EquipmentSlot::Torso;
+            shirtType.maxDurability = 1.f;
+            EquipmentInstance shirtData{};
+            shirtData.definitionID = catalog.Register(shirtType);
+            const auto shirtHandle = objects.Create(shirtData);
+            const auto origin = Where::Cargo(inv.FindFreeCell(bags));
+            inv.Resolve(bags, origin.address)->value = shirtHandle;
+            const auto torso = Where::Worn(EquipmentSlot::Torso);
+            Expect(!transfer(origin, sling) && transfer(origin, torso) &&
+                worn.GetSlot(torso.slot).Item() == shirtHandle && !transfer(torso, pocket) &&
+                inv.Resolve(bags, pocket.address)->Weapon() == heldGun &&
+                transfer(torso, origin) && inv.Resolve(bags, origin.address)->Item() == shirtHandle,
+                "clothing checks both sides of a transfer and returns the same shirt");
+            EquipmentDefinition bagType = shirtType;
+            bagType.name = "Backpack";
+            bagType.slot = EquipmentSlot::Backpack;
+            bagType.storageCapacity = 8;
+            EquipmentInstance bagData{};
+            bagData.definitionID = catalog.Register(bagType);
+            auto handle = objects.Create(bagData);
+            const auto back = Where::Worn(EquipmentSlot::Backpack);
+            Expect(InventorySystem::HoldItem(game, actorID, handle) && transfer(Where::Held(), back) &&
+                inv.Capacity(bags) == 14 && !transfer(back, Where::Cargo(inv.FindFreeCell(bags))) &&
+                transfer(back, Where::Held()) && !grip.allowStow && inv.Capacity(bags) == 6 &&
+                transfer(Where::Held(), back) && inv.Capacity(bags) == 14,
+                "wearing and removing a backpack attaches its capacity exactly once");
+        }
 
         ECSRegistry powerRegistry;
         const Entity generatorEntity = powerRegistry.CreateEntity();
@@ -1102,6 +1959,31 @@ int main()
         forgottenCombatMemory.rangedAimTime == 0.0f,
         "forgetting a combat target clears vision, search and aiming memory together");
 
+    NpcTacticalComponent contactRecovery;
+    contactRecovery.contactObservationAttempts = 3;
+    contactRecovery.contactPhaseTimer = 5.0f;
+    contactRecovery.BeginContactLoss();
+    Expect(contactRecovery.contactPhase ==
+            NpcTacticalComponent::ContactPhase::ReturnToCover &&
+        contactRecovery.contactObservationAttempts == 0 &&
+        contactRecovery.contactPhaseTimer == 0.0f,
+        "a new lost-contact episode starts with a clean return-to-cover budget");
+    contactRecovery.BeginContactObservation(0.35f);
+    Expect(contactRecovery.contactPhase ==
+            NpcTacticalComponent::ContactPhase::ObserveFromCover &&
+        std::abs(contactRecovery.contactPhaseTimer - 0.35f) < 0.0001f,
+        "reaching protection starts one bounded observation delay");
+    contactRecovery.contactObservationAttempts = 1;
+    contactRecovery.BeginContactSearchHandoff();
+    Expect(contactRecovery.contactPhase ==
+            NpcTacticalComponent::ContactPhase::HandOffToSearch &&
+        contactRecovery.contactPhaseTimer == 0.0f,
+        "an exhausted observation hands control to ordinary search");
+    contactRecovery.ResetContactPhase();
+    Expect(!contactRecovery.HasActiveContactPhase() &&
+        contactRecovery.contactObservationAttempts == 0,
+        "reacquiring or forgetting the target clears lost-contact state");
+
     NpcTacticalComponent coverLifecycle;
     coverLifecycle.failedPeekCount = 4;
     coverLifecycle.completedPeekCount = 3;
@@ -1180,14 +2062,14 @@ int main()
             {4.0f, 0.0f, 3.0f}, {4.0f, 0.0f, 0.0f}};
         const XMFLOAT3 escape[]{{0.9f, 0.0f, 0.0f}, {2.0f, 0.0f, 0.0f}, {4.0f, 0.0f, 0.0f}};
         const XMFLOAT3 otherFloor[]{{-4.0f, 3.0f, 0.0f}, {4.0f, 3.0f, 0.0f}};
-        Expect(AssessNpcCoverRoute(crossing, &contact).crossesContact &&
-            !AssessNpcCoverRoute(crossing, nullptr).crossesContact,
+        Expect(NpcRouteGeometry::Assess(crossing, &contact).crossesContact &&
+            !NpcRouteGeometry::Assess(crossing, nullptr).crossesContact,
             "cover route rejects a visible crossing without exposing hidden targets");
-        const auto walked = AssessNpcCoverRoute(detour, &contact);
+        const auto walked = NpcRouteGeometry::Assess(detour, &contact);
         Expect(!walked.crossesContact && std::abs(walked.length - 14.0f) < 0.001f,
             "cover route follows Detour corners and measures the entire detour");
-        Expect(!AssessNpcCoverRoute(escape, &contact).crossesContact &&
-            !AssessNpcCoverRoute(otherFloor, &contact).crossesContact,
+        Expect(!NpcRouteGeometry::Assess(escape, &contact).crossesContact &&
+            !NpcRouteGeometry::Assess(otherFloor, &contact).crossesContact,
             "cover route permits escape from a nearby opponent and movement on another floor");
         NPCCombatComponent observer;
         Expect(!observer.RecentRouteContact(),
@@ -1195,16 +2077,16 @@ int main()
         observer.ObserveVisibleTarget(contact, 0.0f, false, true);
         observer.targetVisible = true;
         const XMFLOAT3 walkToOpening[]{{-3.5f, 0.0f, 1.0f}, {-0.7f, 0.0f, 1.0f}};
-        Expect(AssessNpcCoverRoute(walkToOpening, observer.RecentRouteContact()).crossesContact,
+        Expect(NpcRouteGeometry::Assess(walkToOpening, observer.RecentRouteContact()).crossesContact,
             "a safe waiting position does not legalize an opening beside a seen opponent");
         observer.targetVisible = false;
         observer.TickTargetObservation(1.0f);
-        Expect(AssessNpcCoverRoute(walkToOpening, observer.RecentRouteContact()).crossesContact &&
-            !AssessNpcCoverRoute(escape, observer.RecentRouteContact()).crossesContact,
+        Expect(NpcRouteGeometry::Assess(walkToOpening, observer.RecentRouteContact()).crossesContact &&
+            !NpcRouteGeometry::Assess(escape, observer.RecentRouteContact()).crossesContact,
             "a brief occlusion retains the old corner but still permits an outward escape");
         observer.TickTargetObservation(0.30f);
         Expect(observer.hasLastKnownPosition && !observer.RecentRouteContact() &&
-            !AssessNpcCoverRoute(walkToOpening, observer.RecentRouteContact()).crossesContact,
+            !NpcRouteGeometry::Assess(walkToOpening, observer.RecentRouteContact()).crossesContact,
             "an expired personal sighting cannot keep an opening blocked during search");
         Expect(NpcCoverRouteLengthLimit(true, 28.0f, 100.0f) == 8.0f &&
             NpcCoverRouteLengthLimit(false, 28.0f, 100.0f) == 8.0f &&
@@ -1290,6 +2172,7 @@ int main()
         const DirectX::XMFLOAT3 left{-3, 0, 1}, right{3, 0, 1};
         tactical.squadBuddy = 42;
         tactical.squadBuddyAnchor = left;
+        tactical.squadBuddyFiringPoint = left;
         const auto score = [&](NpcSquadRole role, const DirectX::XMFLOAT3& point)
         {
             tactical.role = role;
@@ -1298,6 +2181,19 @@ int main()
         Expect(score(NpcSquadRole::None, left) == score(NpcSquadRole::None, right) &&
             score(NpcSquadRole::Flanker, left) > score(NpcSquadRole::Flanker, right),
             "flanker prefers the equally accessible cover away from its support partner");
+        tactical.role = NpcSquadRole::Flanker;
+        tactical.squadBuddyAnchor = npc;
+        tactical.squadBuddyFiringPoint = npc;
+        tactical.squadCoveringFireReady = true;
+        const DirectX::XMFLOAT3 sameWall{0, 0, 2};
+        const DirectX::XMFLOAT3 sideOpening{6, 0, 2};
+        Expect(NpcCoverQuery::ScorePosition(tactical, npc, contact, sameWall,
+                &sideOpening) <
+            NpcCoverQuery::ScorePosition(tactical, npc, contact, sameWall),
+            "flank cover is ranked by its actual firing opening, not its waiting point");
+        tactical.squadCoveringFireReady = false;
+        tactical.squadBuddyAnchor = left;
+        tactical.squadBuddyFiringPoint = left;
         tactical.injuryCaution = 1.0f;
         Expect(score(NpcSquadRole::Flanker, left) == score(NpcSquadRole::Flanker, right) &&
             score(NpcSquadRole::Flanker, left) == score(NpcSquadRole::None, left),
@@ -1318,6 +2214,7 @@ int main()
             "the suppressor's extra cover travel cost grows on short moves and is bounded on long ones");
         tactical.underFireTime = 0.0f;
         tactical.squadBuddyAnchor = {-30, 0, 1};
+        tactical.squadBuddyFiringPoint = tactical.squadBuddyAnchor;
         const float independent = score(NpcSquadRole::None, left);
         for (NpcSquadRole role : {NpcSquadRole::Suppressor, NpcSquadRole::Flanker})
         {
@@ -1461,6 +2358,36 @@ int main()
         "incoming fire does not force NPC to stop in the open");
     Expect(!NpcCombatDecisionRules::CanFinishFlank(true, true, false, false),
         "flanker does not settle against its teammate");
+    NpcTacticalComponent crossfire{};
+    crossfire.role = NpcSquadRole::Flanker;
+    crossfire.squadBuddy = 11;
+    crossfire.squadBuddyAnchor = {0.0f, 0.0f, 0.0f};
+    crossfire.squadBuddyFiringPoint = {0.0f, 0.0f, 0.0f};
+    const DirectX::XMFLOAT3 crossfireThreat{0.0f, 0.0f, 10.0f};
+    Expect(NpcCombatDecisionRules::SharesEnemyShotLane(
+            crossfireThreat, {0.0f, 0.0f, 4.0f}, {0.5f, 0.0f, 0.0f}),
+        "fighters at different depths in one corridor share an enemy shot lane");
+    Expect(!NpcCombatDecisionRules::SharesEnemyShotLane(
+            crossfireThreat, {0.0f, 0.0f, 4.0f}, {3.0f, 0.0f, 0.0f}),
+        "a separated lateral firing point breaks the shared shot lane");
+    Expect(NpcCombatDecisionRules::CrowdsAlly(
+            {1.5f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}),
+        "fighters less than two meters apart crowd the same firing position");
+    Expect(!NpcCombatDecisionRules::CrowdsAlly(
+            {2.1f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}),
+        "fighters with separate firing positions do not crowd each other");
+    Expect(!NpcCombatDecisionRules::CrowdsAlly(
+            {0.0f, 3.0f, 0.0f}, {0.0f, 0.0f, 0.0f}),
+        "fighters on different decks can use the same horizontal position");
+    Expect(!NpcCombatDecisionRules::HasUsefulSquadCrossfire(
+            crossfire, {0.5f, 0.0f, 0.0f}, crossfireThreat),
+        "flanker standing beside the suppressor has no useful crossfire angle");
+    Expect(NpcCombatDecisionRules::HasUsefulSquadCrossfire(
+            crossfire, {5.0f, 0.0f, 5.0f}, crossfireThreat),
+        "a separated lateral position forms a useful squad crossfire angle");
+    Expect(NpcCombatDecisionRules::HasUsefulSquadCrossfire(
+            crossfire, {0.0f, 0.0f, 20.0f}, crossfireThreat),
+        "a separated rear position is also a useful crossfire angle");
     NpcTacticalComponent squadDestination{};
     squadDestination.role = NpcSquadRole::Flanker;
     squadDestination.squadBuddy = 12;

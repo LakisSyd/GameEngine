@@ -7,6 +7,7 @@
 #include "Gameplay/Inventory/WeaponPickupSystem.h"
 #include "../../../GameTimer.h"
 #include "cameraclass.h"
+#include "ItemDropSystem.h"
 
 namespace
 {
@@ -63,11 +64,12 @@ GameplayInputSystem::GameplayInputSystem()
     SetBindings(GameAction::Interact, { B::Key('E') });
     SetBindings(GameAction::CloseInteraction, { B::Key(VK_ESCAPE) });
     SetBindings(GameAction::Repair, { B::Key('L') });
+    SetBindings(GameAction::FirstAid, { B::Key('B') });
     SetBindings(GameAction::ToggleView, { B::Key('V') });
     SetBindings(GameAction::TogglePause, { B::Key('P') });
     SetBindings(GameAction::SlowerTime, { B::Key(VK_OEM_4) });
     SetBindings(GameAction::FasterTime, { B::Key(VK_OEM_6) });
-    SetBindings(GameAction::DropWeapon, { B::Key('G') });
+    SetBindings(GameAction::DropItem, { B::Key('G') });
     SetBindings(GameAction::Slot1, { B::Key('1') });
     SetBindings(GameAction::Slot2, { B::Key('2') });
     SetBindings(GameAction::Slot3, { B::Key('3') });
@@ -156,8 +158,9 @@ void GameplayInputSystem::UpdateSession(CameraController& camera, GameTimer& tim
 }
 
 bool GameplayInputSystem::UpdateInventory(WeaponPickupSystem& pickup,
-    ECSRegistry& registry, Entity player, const CameraClass* camera) const
+    SceneManager& scene, Entity player, const CameraClass* camera) const
 {
+    auto& registry = scene.GetECSRegistry();
     static_assert(InventoryComponent::SlotCount == 3,
         "Update the slot action list when inventory size changes");
     constexpr std::array<GameAction, InventoryComponent::SlotCount> slotActions = {
@@ -170,10 +173,13 @@ bool GameplayInputSystem::UpdateInventory(WeaponPickupSystem& pickup,
         pickup.SelectSlot(registry, player, slot);
         changed = true;
     }
-    if (camera && m_frame.Pressed(GameAction::DropWeapon))
+    if (m_frame.Pressed(GameAction::DropItem))
     {
-        pickup.DropActive(registry, player,
-            camera->GetPosition(), camera->GetForward());
+        const auto* hands = registry.GetComponent<HandsComponent>(player);
+        if (hands && hands->held.Item() != INVALID_ITEM_ID)
+            pickup.ReportItemDrop(ItemDropSystem::DropFromHands(scene, player));
+        else if (camera)
+            pickup.DropActive(registry, player, camera->GetPosition(), camera->GetForward());
         changed = true;
     }
     return pickup.ConsumeInventoryChanged() || changed;

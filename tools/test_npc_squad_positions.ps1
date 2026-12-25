@@ -17,7 +17,7 @@ function Write-Json([string]$Path, $Value) {
         [Text.UTF8Encoding]::new($false))
 }
 $template = Join-Path $OutputDirectory 'cover-template.json'
-& (Join-Path $project 'scripts/build_npc_cover_fixture.ps1') -Scene (Join-Path $project 'CombatTrainingGround.json') -Output $template
+& (Join-Path $project 'scripts/build_npc_cover_fixture.ps1') -Scene (Join-Path $project 'levels/CombatTrainingGround.json') -Output $template
 $cases = foreach ($side in @(-1, 1)) {
     foreach ($enabled in @($false, $true)) {
         $scene = Get-Content -LiteralPath $template -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -77,8 +77,10 @@ foreach ($case in $cases) {
         route_m=$reservations[0].route_length; role=$allies[1].squad.role; marker=$reservations[0].marker}
 }
 if ([Math]::Abs($choices.control_left.x - $choices.control_right.x) -gt 0.1 -or
-    $choices.group_left.x -lt 1.7 -or $choices.group_right.x -gt -1.7) {
+    [Math]::Abs($choices.group_left.x - $choices.control_left.x) -gt 0.1 -or
+    [Math]::Abs($choices.group_right.x - $choices.control_right.x) -gt 0.1 -or
+    @($choices.Values | Where-Object marker -ne $null).Count -ne 0) {
     throw "Unexpected side choice: $(ConvertTo-Json -InputObject $choices -Compress)"
 }
 Write-Json (Join-Path $OutputDirectory 'summary.json') $choices
-Write-Output 'PASS: the flanker changed its first valid cover when its partner moved to the other side; both individual controls kept the same marker.'
+Write-Output 'PASS: before confirmed covering fire the flanker kept the individual dynamic-cover choice; authored markers were not selected.'

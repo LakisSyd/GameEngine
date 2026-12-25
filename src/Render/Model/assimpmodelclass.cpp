@@ -3,6 +3,9 @@
 // ============================================================================
 
 #include "assimpmodelclass.h"
+#include "Json/json.hpp"
+#include "Gameplay/Inventory/EquipmentPackages.h"
+#include <DirectXPackedVector.h>
 #include <iostream>
 #include <Windows.h>
 #include <fstream>
@@ -13,6 +16,8 @@
 #include <DirectXMath.h>
 #include <functional>
 #include <iomanip>
+#include <filesystem>
+#include <unordered_set>
 using namespace DirectX;
 
 // ============================================================================
@@ -194,7 +199,9 @@ static XMMATRIX FistCorrectionForBone(const std::string& nodeName,
     if (!keys || keys->empty()) return XMMatrixIdentity();
     for (const auto& captured : kFistBoneRotations)
     {
-        if (NormalizeBoneName(captured.bone) != nodeName) continue;
+        // Captured names are already normalized. Re-normalizing all 28 string
+        // literals for every hierarchy node dominated the Debug pose sample.
+        if (nodeName != captured.bone) continue;
         const float amount = EvaluateFistAmount(*keys, clip,
             captured.rightHand, variant, seconds);
         if (std::abs(amount) <= 0.00001f) return XMMatrixIdentity();
@@ -588,106 +595,183 @@ void AssimpModelClass::LoadBones(const aiScene* scene)
 // ============================================================================
 // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
 // ============================================================================
+static AssimpModelClass::AnimationClip DecodeAnimation(const aiAnimation* anim)
+{
+    using AnimationClip = AssimpModelClass::AnimationClip;
+    using BoneAnimationChannel = AssimpModelClass::BoneAnimationChannel;
+    using KeyPosition = AssimpModelClass::KeyPosition;
+    using KeyRotation = AssimpModelClass::KeyRotation;
+    using KeyScale = AssimpModelClass::KeyScale;
+    AnimationClip clip;
+    clip.name = anim->mName.C_Str();
+    clip.duration = (float)anim->mDuration;
+    clip.ticksPerSecond = (anim->mTicksPerSecond == 0.0) ? 24.0f : (float)anim->mTicksPerSecond;
+
+#if DEBUG_VERBOSE
+    OutputDebugStringA(("\nAnimation: " + clip.name + "\n").c_str());
+    OutputDebugStringA(("  Duration: " + std::to_string(clip.duration) + " ticks\n").c_str());
+    OutputDebugStringA(("  TicksPerSecond: " + std::to_string(clip.ticksPerSecond) + "\n").c_str());
+    OutputDebugStringA(("  Channels: " + std::to_string(anim->mNumChannels) + "\n").c_str());
+#endif
+
+    for (unsigned int c = 0; c < anim->mNumChannels; ++c)
+    {
+        aiNodeAnim* channel = anim->mChannels[c];
+        BoneAnimationChannel boneChannel;
+
+        // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ: пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ mNodeName пїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
+        boneChannel.nodeName = NormalizeBoneName(channel->mNodeName.C_Str());
+        std::string originalNodeName = channel->mNodeName.C_Str();
+
+#if DEBUG_ANIMATION_KEYS
+        char dbg[512];
+        sprintf_s(dbg, "  Channel[%d]: original='%s' -> normalized='%s'\n",
+            c, originalNodeName.c_str(), boneChannel.nodeName.c_str());
+        OutputDebugStringA(dbg);
+        OutputDebugStringA(("    Pos keys: " + std::to_string(channel->mNumPositionKeys) + "\n").c_str());
+        OutputDebugStringA(("    Rot keys: " + std::to_string(channel->mNumRotationKeys) + "\n").c_str());
+        OutputDebugStringA(("    Scale keys: " + std::to_string(channel->mNumScalingKeys) + "\n").c_str());
+#endif
+
+        // пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
+        for (unsigned int k = 0; k < channel->mNumPositionKeys; ++k)
+        {
+            KeyPosition kp;
+            kp.position = XMFLOAT3(
+                channel->mPositionKeys[k].mValue.x,
+                channel->mPositionKeys[k].mValue.y,
+                channel->mPositionKeys[k].mValue.z);
+            kp.timeStamp = (float)channel->mPositionKeys[k].mTime;
+            boneChannel.positions.push_back(kp);
+
+#if DEBUG_ANIMATION_KEYS && k < 3
+            PrintVector3(kp.position, "      Pos key[" + std::to_string(k) + "]");
+#endif
+        }
+
+        // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
+        for (unsigned int k = 0; k < channel->mNumRotationKeys; ++k)
+        {
+            KeyRotation kr;
+            aiQuaternion q = channel->mRotationKeys[k].mValue;
+
+            kr.orientation = XMFLOAT4(
+                channel->mRotationKeys[k].mValue.x,
+                channel->mRotationKeys[k].mValue.y,
+                channel->mRotationKeys[k].mValue.z,
+                channel->mRotationKeys[k].mValue.w);
+            kr.timeStamp = (float)channel->mRotationKeys[k].mTime;
+            boneChannel.rotations.push_back(kr);
+
+#if DEBUG_ANIMATION_KEYS && k < 3
+            PrintQuaternion(kr.orientation, "      Rot key[" + std::to_string(k) + "]");
+#endif
+        }
+
+        // пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
+        for (unsigned int k = 0; k < channel->mNumScalingKeys; ++k)
+        {
+            KeyScale ks;
+            ks.scale = XMFLOAT3(
+                channel->mScalingKeys[k].mValue.x,
+                channel->mScalingKeys[k].mValue.y,
+                channel->mScalingKeys[k].mValue.z);
+            ks.timeStamp = (float)channel->mScalingKeys[k].mTime;
+            boneChannel.scales.push_back(ks);
+
+#if DEBUG_ANIMATION_KEYS && k < 3
+            PrintVector3(ks.scale, "      Scale key[" + std::to_string(k) + "]");
+#endif
+        }
+
+        const auto considerStep = [&](const auto& keys) {
+            if (keys.size() < 2) return;
+            const float dt = (keys.back().timeStamp - keys.front().timeStamp) /
+                (clip.ticksPerSecond * static_cast<float>(keys.size() - 1));
+            if (dt > 0.0001f && (clip.sampleStep == 0 || dt < clip.sampleStep))
+                clip.sampleStep = dt;
+        };
+        considerStep(boneChannel.positions);
+        considerStep(boneChannel.rotations);
+        considerStep(boneChannel.scales);
+        clip.channels.push_back(boneChannel);
+    }
+    return clip;
+}
+
 void AssimpModelClass::LoadAnimations(const aiScene* scene)
 {
     m_animations.clear();
-
-
-
-    for (unsigned int i = 0; i < scene->mNumAnimations; ++i)
-    {
-        aiAnimation* anim = scene->mAnimations[i];
-        AnimationClip clip;
-        clip.name = anim->mName.C_Str();
-        clip.duration = (float)anim->mDuration;
-        clip.ticksPerSecond = (anim->mTicksPerSecond == 0.0) ? 24.0f : (float)anim->mTicksPerSecond;
-
-#if DEBUG_VERBOSE
-        OutputDebugStringA(("\nAnimation[" + std::to_string(i) + "]: " + clip.name + "\n").c_str());
-        OutputDebugStringA(("  Duration: " + std::to_string(clip.duration) + " ticks\n").c_str());
-        OutputDebugStringA(("  TicksPerSecond: " + std::to_string(clip.ticksPerSecond) + "\n").c_str());
-        OutputDebugStringA(("  Channels: " + std::to_string(anim->mNumChannels) + "\n").c_str());
-#endif
-
-        for (unsigned int c = 0; c < anim->mNumChannels; ++c)
-        {
-            aiNodeAnim* channel = anim->mChannels[c];
-            BoneAnimationChannel boneChannel;
-
-            // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ: пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ mNodeName пїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
-            boneChannel.nodeName = NormalizeBoneName(channel->mNodeName.C_Str());
-            std::string originalNodeName = channel->mNodeName.C_Str();
-
-#if DEBUG_ANIMATION_KEYS
-            char dbg[512];
-            sprintf_s(dbg, "  Channel[%d]: original='%s' -> normalized='%s'\n",
-                c, originalNodeName.c_str(), boneChannel.nodeName.c_str());
-            OutputDebugStringA(dbg);
-            OutputDebugStringA(("    Pos keys: " + std::to_string(channel->mNumPositionKeys) + "\n").c_str());
-            OutputDebugStringA(("    Rot keys: " + std::to_string(channel->mNumRotationKeys) + "\n").c_str());
-            OutputDebugStringA(("    Scale keys: " + std::to_string(channel->mNumScalingKeys) + "\n").c_str());
-#endif
-
-            // пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
-            for (unsigned int k = 0; k < channel->mNumPositionKeys; ++k)
-            {
-                KeyPosition kp;
-                kp.position = XMFLOAT3(
-                    channel->mPositionKeys[k].mValue.x,
-                    channel->mPositionKeys[k].mValue.y,
-                    channel->mPositionKeys[k].mValue.z);
-                kp.timeStamp = (float)channel->mPositionKeys[k].mTime;
-                boneChannel.positions.push_back(kp);
-
-#if DEBUG_ANIMATION_KEYS && k < 3
-                PrintVector3(kp.position, "      Pos key[" + std::to_string(k) + "]");
-#endif
-            }
-
-            // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
-            for (unsigned int k = 0; k < channel->mNumRotationKeys; ++k)
-            {
-                KeyRotation kr;
-                aiQuaternion q = channel->mRotationKeys[k].mValue;
-
-                kr.orientation = XMFLOAT4(
-                    channel->mRotationKeys[k].mValue.x,
-                    channel->mRotationKeys[k].mValue.y,
-                    channel->mRotationKeys[k].mValue.z,
-                    channel->mRotationKeys[k].mValue.w);
-                kr.timeStamp = (float)channel->mRotationKeys[k].mTime;
-                boneChannel.rotations.push_back(kr);
-
-#if DEBUG_ANIMATION_KEYS && k < 3
-                PrintQuaternion(kr.orientation, "      Rot key[" + std::to_string(k) + "]");
-#endif
-            }
-
-            // пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
-            for (unsigned int k = 0; k < channel->mNumScalingKeys; ++k)
-            {
-                KeyScale ks;
-                ks.scale = XMFLOAT3(
-                    channel->mScalingKeys[k].mValue.x,
-                    channel->mScalingKeys[k].mValue.y,
-                    channel->mScalingKeys[k].mValue.z);
-                ks.timeStamp = (float)channel->mScalingKeys[k].mTime;
-                boneChannel.scales.push_back(ks);
-
-#if DEBUG_ANIMATION_KEYS && k < 3
-                PrintVector3(ks.scale, "      Scale key[" + std::to_string(k) + "]");
-#endif
-            }
-
-            clip.channels.push_back(boneChannel);
-        }
-        m_animations.push_back(clip);
-    }
-
-#if DEBUG_VERBOSE
-    OutputDebugStringA("========== END ANIMATIONS ==========\n\n");
-#endif
+    for (unsigned i = 0; i < scene->mNumAnimations; ++i)
+        m_animations.push_back(DecodeAnimation(scene->mAnimations[i]));
 }
+
+// Keep embedded indices stable for existing scenes. External clips are
+// independent, one per file, and borrow only the base model's skin.
+static void LoadPublishedClips(const char* modelPath, const aiScene* base,
+    std::vector<AssimpModelClass::AnimationClip>& clips)
+{
+    namespace fs = std::filesystem;
+    const auto model = fs::path(modelPath);
+    const auto dir = model.parent_path() / "animations" / model.stem();
+    std::error_code ec;
+    std::vector<fs::path> paths;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().extension() == ".glb" && it->is_regular_file(ec))
+            paths.push_back(it->path());
+    std::sort(paths.begin(), paths.end());
+    std::ofstream reviewLog;
+    if (!paths.empty() && std::wcsstr(GetCommandLineW(), L"--pose-review"))
+    {
+        fs::create_directories("tools/qa/pose_review", ec);
+        reviewLog.open(fs::path("tools/qa/pose_review") / (model.stem().string() + ".clips.txt"));
+    }
+    for (const auto& path : paths)
+    {
+        const auto filename = path.string();
+        const auto skip = [&] {
+            if (reviewLog) reviewLog << "SKIP " << filename << "\n";
+            OutputDebugStringA(("Ignoring incompatible animation: " + filename + "\n").c_str());
+        };
+        Assimp::Importer reader;
+        const auto* src = reader.ReadFile(filename, aiProcess_ConvertToLeftHanded);
+        if (!src || !src->mRootNode || src->mNumAnimations != 1 ||
+            src->mAnimations[0]->mName.C_Str() != path.stem().string())
+        {
+            skip();
+            continue;
+        }
+        const auto* anim = src->mAnimations[0];
+        bool valid = anim->mNumChannels > 0 && std::isfinite(anim->mDuration);
+        std::unordered_set<std::string> seen;
+        for (unsigned j = 0; valid && j < anim->mNumChannels; ++j)
+        {
+            const auto* channel = anim->mChannels[j];
+            const auto* a = src->mRootNode->FindNode(channel->mNodeName);
+            const auto* b = base->mRootNode->FindNode(channel->mNodeName);
+            valid = a && b && a->mParent && b->mParent &&
+                a->mParent->mName == b->mParent->mName &&
+                a->mTransformation.Equal(b->mTransformation, 0.0002f) &&
+                seen.insert(channel->mNodeName.C_Str()).second &&
+                channel->mNumRotationKeys && channel->mNumPositionKeys && channel->mNumScalingKeys;
+        }
+        if (!valid || (model.stem().string().starts_with("Kevin_Combat_") && seen.size()!=65))
+        {
+            skip();
+            continue;
+        }
+        auto clip = DecodeAnimation(anim);
+        auto old = std::find_if(clips.begin(), clips.end(), [&](const auto& c) {
+            return c.name == clip.name;
+        });
+        if (old == clips.end()) clips.push_back(std::move(clip));
+        else *old = std::move(clip);
+        if (reviewLog) reviewLog << "OK " << filename << "\n";
+        OutputDebugStringA(("Published animation loaded: " + filename + "\n").c_str());
+    }
+}
+
+
 
 // ============================================================================
 // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
@@ -877,6 +961,330 @@ void AssimpModelClass::ReadNodeHierarchy(
 // ============================================================================
 // Initialize пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
 // ============================================================================
+namespace {
+struct MorphDelta { XMFLOAT3 position, normal; };
+struct MorphConstants {
+    UINT count, clothBase, clothEnabled, flapBase;
+    XMFLOAT4 entries[16];
+    XMFLOAT4 motion;
+    XMFLOAT4 sections[4],flap[3];
+};
+static_assert(sizeof(MorphConstants) == 400);
+
+bool LoadShapeKeys(ID3D11Device* device, const aiMesh& mesh, AssimpModelClass::MeshPart& part)
+{
+    if (!mesh.mNumAnimMeshes) return true;
+    std::vector<MorphDelta> data;
+    for (unsigned i = 0; i < mesh.mNumAnimMeshes; ++i) {
+        const auto* key = mesh.mAnimMeshes[i];
+        if (!key || key->mNumVertices != mesh.mNumVertices) continue;
+        // Float offsets in the shader are exact up to 2^24.
+        if (data.size() + mesh.mNumVertices > (1u << 24)) return false;
+        std::string name = key->mName.C_Str();
+        if (name.empty()) name = "target_" + std::to_string(i);
+        part.morphTargets.emplace_back(name, key->mWeight);
+        for (unsigned v = 0; v < mesh.mNumVertices; ++v) {
+            aiVector3D p, n;
+            if (key->mVertices) p = key->mVertices[v] - mesh.mVertices[v];
+            if (key->mNormals && mesh.mNormals) n = key->mNormals[v] - mesh.mNormals[v];
+            data.push_back({{p.x,p.y,p.z},{n.x,n.y,n.z}});
+        }
+    }
+    // The exporter appends four signed cloth modes. Interleave them as 12
+    // half floats per vertex so the vertex shader can fetch all four at once.
+    const size_t count = part.morphTargets.size();
+    if (part.garment && count >= 4 &&
+        part.morphTargets[count-4].first == "DXCloth_0" &&
+        part.morphTargets[count-3].first == "DXCloth_1" &&
+        part.morphTargets[count-2].first == "DXCloth_2" &&
+        part.morphTargets[count-1].first == "DXCloth_3") {
+        const size_t base = (count-4)*mesh.mNumVertices;
+        for (size_t v=0; v<mesh.mNumVertices; ++v) {
+            DirectX::PackedVector::HALF packed[12];
+            for (size_t mode=0; mode<4; ++mode) {
+                const auto& d=data[base+mode*mesh.mNumVertices+v].position;
+                packed[mode*3+0]=DirectX::PackedVector::XMConvertFloatToHalf(d.x);
+                packed[mode*3+1]=DirectX::PackedVector::XMConvertFloatToHalf(d.y);
+                packed[mode*3+2]=DirectX::PackedVector::XMConvertFloatToHalf(d.z);
+            }
+            static_assert(sizeof(packed)==sizeof(MorphDelta));
+            memcpy(&data[base+v],packed,sizeof(packed));
+        }
+        data.resize(base+mesh.mNumVertices);
+        part.morphTargets.resize(count-4);
+        part.morphTargets.emplace_back("DXCloth_0",0.f);
+    }
+    if (data.empty()) return true;
+    part.morphVertexCount = mesh.mNumVertices;
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = UINT(data.size() * sizeof(MorphDelta));
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    desc.StructureByteStride = sizeof(MorphDelta);
+    D3D11_SUBRESOURCE_DATA init{data.data()};
+    Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+    if (FAILED(device->CreateBuffer(&desc, &init, buffer.GetAddressOf()))) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    view.Buffer.NumElements = UINT(data.size());
+    if (FAILED(device->CreateShaderResourceView(buffer.Get(), &view, part.morphDeltas.GetAddressOf()))) return false;
+    desc = {};
+    desc.ByteWidth = sizeof(MorphConstants);
+    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    desc.Usage = D3D11_USAGE_DYNAMIC;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    return SUCCEEDED(device->CreateBuffer(&desc, nullptr, part.morphConstants.GetAddressOf()));
+}
+}
+
+float AssimpModelClass::ForwardReachWeight(const AnimationComponent& pose) const
+{
+    const auto arm = m_boneInfoMap.find(NormalizeBoneName("mixamorig:LeftArm"));
+    const auto parent = m_boneInfoMap.find(NormalizeBoneName("mixamorig:LeftShoulder"));
+    if (arm == m_boneInfoMap.end() || parent == m_boneInfoMap.end()) return 0;
+    const auto& skin = pose.finalBoneMatrices;
+    const size_t a = arm->second.boneIndex, p = parent->second.boneIndex;
+    if (a >= skin.size() || p >= skin.size()) return 0;
+    // Remove the animated clavicle, then express the rotation in arm bind axes.
+    // Row vectors, left-handed Assimp space (Blender local X and Y flip sign).
+    const XMMATRIX bindInv = XMLoadFloat4x4(&arm->second.offsetMatrix);
+    const XMMATRIX local = XMMatrixInverse(nullptr, bindInv) * XMLoadFloat4x4(&skin[a])
+        * XMMatrixInverse(nullptr, XMLoadFloat4x4(&skin[p])) * bindInv;
+    XMFLOAT4X4 m;
+    XMStoreFloat4x4(&m, local);
+    const float z = atan2f(m._12, m._11);
+    const float negY = atan2f(-m._13, hypotf(m._11, m._12));
+    const float negX = -atan2f(m._23, m._33);
+    // The older Combat rig raises the arm with more X swing and less Y twist.
+    const float reach = (std::max)(negY, negX);
+    if (!std::isfinite(z) || !std::isfinite(reach)) return 0;
+    return std::clamp((z - .58f) * 2.1f, 0.f, 1.f)
+         * std::clamp((reach - .2f) * 1.8f, 0.f, 1.f);
+}
+
+// DX_Shirt uses the active upper-body clip when the skeleton has two layers.
+// Weight curves are ordinary glTF animation channels sampled in Assimp ticks.
+namespace {
+using FabricJson=nlohmann::json;
+static const char* zoneNames[]={"hem","torso","left","right"};
+static bool DecodeFabric(const FabricJson& data,FabricSettings& dst) {
+    if(data.at("version").get<int>()!=1) return false;
+    FabricSettings next;
+    auto read=[](const FabricJson& j,const char* key,float lo,float hi){
+        float v=j.at(key).get<float>();
+        if(!std::isfinite(v) || v<lo || v>hi) throw std::runtime_error("invalid fabric parameter");
+        return v;
+    };
+    next.strength=read(data,"strength",0,30);
+    for(int i=0;i<4;i++){
+        const auto& j=data.at(zoneNames[i]);
+        next.zones[i]={read(j,"stiffness",5,40),read(j,"damping",2,30),read(j,"inertia",0,2),
+            read(j,"limit",0,6),read(j,"gravity",0,3),read(j,"wind",0,3),
+            read(j,"vertical",0,2),read(j,"horizontal",0,2),int(read(j,"preset",0,4))};
+    }
+    next.kind=data.value("kind","SHIRT");
+    next.label=data.value("label","Shirt");
+    if (data.contains("regions") && data.at("regions").size()==4)
+        for(int i=0;i<4;i++) next.regions[i]=data.at("regions").at(i).get<std::string>();
+    if(data.contains("flapLength")){
+        next.flapLength=read(data,"flapLength",2,100);
+        next.flapDamping=read(data,"flapDamping",2,30);
+        next.flapInertia=read(data,"flapInertia",0,3);
+        next.flapWind=read(data,"flapWind",0,4);
+    }
+    dst=next;
+    return true;
+}
+static bool ReadFabricGlb(const std::filesystem::path& path,std::unordered_map<std::string,FabricSettings>& items) {
+    try {
+        std::ifstream in(path,std::ios::binary);
+        uint32_t h[5]{};
+        if(!in.read(reinterpret_cast<char*>(h),sizeof(h)) || h[0]!=0x46546c67 || h[1]!=2 ||
+            h[4]!=0x4e4f534a || h[3]>32*1024*1024) return false;
+        std::string text(h[3],' ');
+        if(!in.read(text.data(),h[3])) return false;
+        const auto doc=FabricJson::parse(text);
+        const auto& extras=doc.at("asset").at("extras");
+        if(extras.contains("DXWardrobe")) {
+            for(const auto& item:extras.at("DXWardrobe").items()){
+                FabricSettings cfg;
+                if(DecodeFabric(item.value(),cfg))items.emplace(item.key(),cfg);
+            }
+            return !items.empty();
+        }
+        FabricSettings cfg;
+        if(!DecodeFabric(extras.at("DXFabric"),cfg))return false;
+        items.emplace("DX_Shirt",cfg);
+        return true;
+    } catch (const std::exception&) { return false; }
+}
+}
+
+bool AssimpModelClass::LoadFabric() {
+    try {
+        std::ifstream in(fabricFile);
+        if (!fabricEnabled || !in) return false;
+        const auto j=FabricJson::parse(in);
+        auto loaded=fabrics;
+        for(auto& cfg:loaded){
+            const auto& item=j.contains("items")?j.at("items").at(cfg.label):j;
+            if(!j.contains("items") && loaded.size()!=1)return false;
+            FabricSettings next;
+            if(!DecodeFabric(item,next))return false;
+            next.freeEdge=cfg.freeEdge;
+            next.label=cfg.label;next.kind=cfg.kind;
+            for(int i=0;i<4;i++) next.regions[i]=cfg.regions[i];
+            cfg=next;
+        }
+        fabrics=std::move(loaded);
+        return true;
+    } catch(const std::exception&){return false;}
+}
+bool AssimpModelClass::SaveFabric() const {
+    if(!fabricEnabled || fabricFile.empty())return false;
+    FabricJson j={{"version",2}};
+    for(const auto& cfg:fabrics){
+        FabricJson item={{"version",1},{"strength",cfg.strength},{"kind",cfg.kind},{"label",cfg.label},
+            {"flapLength",cfg.flapLength},{"flapDamping",cfg.flapDamping},{"flapInertia",cfg.flapInertia},{"flapWind",cfg.flapWind}};
+        for(int i=0;i<4;i++){
+            const auto& z=cfg.zones[i];
+            item[zoneNames[i]]={{"preset",z.preset},{"stiffness",z.stiffness},{"damping",z.damping},
+                {"inertia",z.inertia},{"limit",z.limit},{"gravity",z.gravity},{"wind",z.wind},
+                {"vertical",z.vertical},{"horizontal",z.horizontal}};
+        }
+        item["regions"]={cfg.regions[0],cfg.regions[1],cfg.regions[2],cfg.regions[3]};
+        j["items"][cfg.label]=item;
+    }
+    const auto temp=fabricFile+".tmp";
+    std::ofstream out(temp);
+    out<<j.dump(2);
+    out.close();
+    return out && MoveFileExA(temp.c_str(),fabricFile.c_str(),MOVEFILE_REPLACE_EXISTING);
+}
+
+static float GarmentValue(const aiMeshMorphAnim* channel, unsigned target, double time)
+{
+    if (!channel || !channel->mNumKeys) return 0.f;
+    const auto* begin = channel->mKeys;
+    const auto* end = begin + channel->mNumKeys;
+    const auto* next = std::upper_bound(begin, end, time,
+        [](double t, const aiMeshMorphKey& key) { return t < key.mTime; });
+    auto value = [target](const aiMeshMorphKey& key) {
+        if (target < key.mNumValuesAndWeights && key.mValues[target] == target)
+            return float(key.mWeights[target]);
+        for (unsigned j = 0; j < key.mNumValuesAndWeights; ++j)
+            if (key.mValues[j] == target) return float(key.mWeights[j]);
+        return 0.f;
+    };
+    if (next == begin) return value(*begin);
+    if (next == end) return value(end[-1]);
+    const double span = next->mTime - next[-1].mTime;
+    const float a = value(next[-1]);
+    return span > 0 ? a + (value(*next) - a) * float((time - next[-1].mTime) / span) : a;
+}
+
+void AssimpModelClass::BindShapeKeys(ID3D11DeviceContext* context, const MeshPart* part,
+                                      const AnimationComponent* pose) const
+{
+    ID3D11Buffer* cb = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    const aiMeshMorphAnim* garmentChannel = nullptr;
+    double garmentTime = 0;
+    if (part && part->garment && pose && m_scene) {
+        const auto* upper = pose->socketPreviewEnabled && pose->previewSourceOnly ?
+            nullptr : GetAnimation(pose->upperBodyAnimationIndex);
+        const bool legs=part->garmentSlot<fabrics.size() &&
+            (fabrics[part->garmentSlot].kind=="PANTS" || fabrics[part->garmentSlot].kind=="SKIRT");
+        if(legs)upper=nullptr;
+        const auto* clip = upper ? upper : GetAnimation(pose->animationIndex);
+        if (clip) {
+            if (!part->garmentSkins.empty()) {
+                const auto it = part->garmentSkins.find(clip->name);
+                ID3D11Buffer* vb = it == part->garmentSkins.end() ? part->vertexBuffer : it->second.Get();
+                UINT stride = sizeof(VertexType), offset = 0;
+                context->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            }
+            // The body supplies the clip and its playback time. The garment supplies only morph keys.
+            const auto* tracks = part->garmentSource ? part->garmentSource->GetScene() : m_scene;
+            for (unsigned i = 0; i < tracks->mNumAnimations; ++i) {
+                const aiAnimation& anim = *tracks->mAnimations[i];
+                if (clip->name != anim.mName.C_Str()) continue;
+                const double seconds = upper ? pose->upperBodyTime : pose->currentTime;
+                const double phase = clip->duration > 0 ?
+                    seconds * (clip->ticksPerSecond > 0 ? clip->ticksPerSecond : 24.) / clip->duration : 0.;
+                garmentTime = std::clamp(phase, 0., 1.) * anim.mDuration;
+                for (unsigned j = 0; j < anim.mNumMorphMeshChannels; ++j)
+                    if (part->garmentName == anim.mMorphMeshChannels[j]->mName.C_Str())
+                        garmentChannel = anim.mMorphMeshChannels[j];
+                break;
+            }
+        }
+    }
+    if (part && part->morphConstants) {
+        MorphConstants values{};
+        size_t targets = part->morphTargets.size();
+        if (part->garment && targets && part->morphTargets.back().first == "DXCloth_0") {
+            --targets;
+            const auto slot=part->garmentSlot;
+            const bool configured=slot<fabrics.size();
+            const bool animated=configured && pose && slot<pose->outfitMotion.size();
+            const size_t base=targets;
+            const bool flap=targets && part->morphTargets[targets-1].first=="DXFlap";
+            if(flap)--targets;
+            if (animated && pose->outfitMotion[slot].ready && fabrics[slot].strength>0) {
+                const auto& state=pose->outfitMotion[slot];
+                values.clothBase=UINT(base*part->morphVertexCount);
+                values.clothEnabled=2;
+                for(int i=0;i<4;i++) values.sections[i]=state.offset(i,fabrics[slot]);
+                if(flap){
+                    values.clothEnabled=3;
+                    values.flapBase=UINT(targets*part->morphVertexCount);
+                    for(int i=0;i<3;i++)values.flap[i]=state.flap[i];
+                }
+            } else if(!configured && pose && pose->shirt.ready && ShirtMotion::strengthPercent>0) {
+                const auto& shirt=pose->shirt;
+                values.motion={shirt.weight(0),shirt.weight(1),shirt.weight(2),shirt.weight(3)};
+                values.clothBase=UINT(base*part->morphVertexCount);
+                values.clothEnabled=1;
+            }
+        }
+        for (size_t i = 0; i < targets && values.count < 16; ++i) {
+            const auto& [name, initial] = part->morphTargets[i];
+            float weight = initial;
+            if (pose) {
+                auto it = pose->shapeKeyWeights.find(name);
+                if (it != pose->shapeKeyWeights.end()) weight = it->second;
+                else if (part->garment && name.rfind("DX ", 0) == 0)
+                    weight = GarmentValue(garmentChannel, static_cast<unsigned>(i), garmentTime);
+                else if (name == "Deltoid.L | Forward reach" || name == "Sleeve.L | Forward reach")
+                    weight = ForwardReachWeight(*pose);
+            }
+            if (!std::isfinite(weight) || fabsf(weight) < .0001f) continue;
+            values.entries[values.count++] = XMFLOAT4(float(i * part->morphVertexCount), weight, 0, 0);
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if ((values.count || values.clothEnabled) && SUCCEEDED(context->Map(part->morphConstants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            cb = part->morphConstants.Get();
+            memcpy(mapped.pData, &values, sizeof(values));
+            context->Unmap(cb, 0);
+            srv = part->morphDeltas.Get();
+        }
+    }
+    context->VSSetConstantBuffers(10, 1, &cb);
+    context->VSSetShaderResources(12, 1, &srv);
+}
+
+static void ReleaseMeshPart(AssimpModelClass::MeshPart& part)
+{
+    if (part.vertexBuffer) { part.vertexBuffer->Release(); part.vertexBuffer = nullptr; }
+    if (part.indexBuffer) { part.indexBuffer->Release(); part.indexBuffer = nullptr; }
+    if (part.texture) { part.texture->Release(); part.texture = nullptr; }
+    if (part.normalMap) { part.normalMap->Release(); part.normalMap = nullptr; }
+    if (part.metalness) { part.metalness->Release(); part.metalness = nullptr; }
+    if (part.roughness) { part.roughness->Release(); part.roughness = nullptr; }
+}
+
 bool AssimpModelClass::Initialize(
     ID3D11Device* device,
     ID3D11DeviceContext* deviceContext,
@@ -890,6 +1298,15 @@ bool AssimpModelClass::Initialize(
     Shutdown();
     m_scene = nullptr;
 
+    std::string previewPath;
+    if (modelPath && GetEnvironmentVariableA("DX_GARMENT_PREVIEW", nullptr, 0) &&
+        std::filesystem::path(modelPath).filename() == "Kevin_Combat_Game.glb") {
+        char option[16]{};
+        GetEnvironmentVariableA("DX_GARMENT_PREVIEW", option, sizeof(option));
+        previewPath = (std::filesystem::path(modelPath).parent_path() /
+            (strcmp(option,"motion")==0 ? "Kevin_ClothMotion.glb" : "Kevin_Outfit.glb")).string();
+        if (std::filesystem::exists(previewPath)) modelPath = previewPath.c_str();
+    }
     try {
         m_scene = m_importer.ReadFile(modelPath,
             aiProcess_Triangulate |
@@ -918,6 +1335,9 @@ bool AssimpModelClass::Initialize(
 #endif
 
     m_totalIndexCount = 0;
+    fabricEnabled=false;
+    fabrics.clear();importedFabrics.clear();
+    std::fill_n(m_shirtBones,6,-1);
     m_meshParts.clear();
     m_cpuVertices.clear();
     m_cpuTriangles.clear();
@@ -931,6 +1351,7 @@ bool AssimpModelClass::Initialize(
     // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
     LoadBones(m_scene);
     LoadAnimations(m_scene);
+    LoadPublishedClips(modelPath, m_scene, m_animations);
 
 
 
@@ -953,176 +1374,306 @@ bool AssimpModelClass::Initialize(
     }
 
     // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
-    for (unsigned int i = 0; i < m_scene->mNumMeshes; ++i)
+    auto appendParts = [&](const aiScene* source, const std::filesystem::path& sourcePath,
+                           const std::shared_ptr<Assimp::Importer>& importer) -> bool
     {
-        aiMesh* mesh = m_scene->mMeshes[i];
-        // REF_ objects are Blender authoring references (e.g. a rifle preview).
-        // Runtime weapons are independent entities attached to the animated wrist.
-        auto isReference = [&](auto&& self, const aiNode* node, bool reference) -> bool {
-            reference = reference || std::string(node->mName.C_Str()).rfind("REF_", 0) == 0;
-            if (reference)
-                for (unsigned int n = 0; n < node->mNumMeshes; ++n)
-                    if (node->mMeshes[n] == i) return true;
-            for (unsigned int n = 0; n < node->mNumChildren; ++n)
-                if (self(self, node->mChildren[n], reference)) return true;
-            return false;
-        };
-        if (isReference(isReference, m_scene->mRootNode, false)) continue;
-        if (mesh->mNumVertices == 0) continue;
-
-#if DEBUG_VERBOSE
-        OutputDebugStringA(("Processing mesh " + std::to_string(i) + ": " +
-            (mesh->mName.C_Str()[0] ? mesh->mName.C_Str() : "unnamed") + "\n").c_str());
-#endif
-
-        MeshPart part;
-        part.indexCount = static_cast<int>(mesh->mNumFaces) * 3;
-        m_totalIndexCount += part.indexCount;
-
-        std::vector<VertexType> vertices;
-        vertices.reserve(mesh->mNumVertices);
-
-        for (unsigned int j = 0; j < mesh->mNumVertices; ++j)
+        std::unordered_map<std::string,FabricSettings> wardrobe;
+        bool readWardrobe=false;
+        for (unsigned int i = 0; i < source->mNumMeshes; ++i)
         {
-            VertexType v = {};
+            aiMesh* mesh = source->mMeshes[i];
+            // REF_ objects are Blender authoring references (e.g. a rifle preview).
+            // Runtime weapons are independent entities attached to the animated wrist.
+            auto isReference = [&](auto&& self, const aiNode* node, bool reference) -> bool {
+                reference = reference || std::string(node->mName.C_Str()).rfind("REF_", 0) == 0;
+                if (reference)
+                    for (unsigned int n = 0; n < node->mNumMeshes; ++n)
+                        if (node->mMeshes[n] == i) return true;
+                for (unsigned int n = 0; n < node->mNumChildren; ++n)
+                    if (self(self, node->mChildren[n], reference)) return true;
+                return false;
+            };
+            if (isReference(isReference, source->mRootNode, false)) continue;
+            if (mesh->mNumVertices == 0) continue;
 
-            v.position = XMFLOAT3(mesh->mVertices[j].x, mesh->mVertices[j].y, mesh->mVertices[j].z);
-            v.texture = mesh->HasTextureCoords(0) ? XMFLOAT2(mesh->mTextureCoords[0][j].x, mesh->mTextureCoords[0][j].y) : XMFLOAT2(0, 0);
-            v.normal = mesh->HasNormals() ? XMFLOAT3(mesh->mNormals[j].x, mesh->mNormals[j].y, mesh->mNormals[j].z) : XMFLOAT3(0, 1, 0);
-            if (mesh->HasTangentsAndBitangents()) {
-                v.tangent = XMFLOAT3(mesh->mTangents[j].x, mesh->mTangents[j].y, mesh->mTangents[j].z);
-                v.binormal = XMFLOAT3(mesh->mBitangents[j].x, mesh->mBitangents[j].y, mesh->mBitangents[j].z);
+    #if DEBUG_VERBOSE
+            OutputDebugStringA(("Processing mesh " + std::to_string(i) + ": " +
+                (mesh->mName.C_Str()[0] ? mesh->mName.C_Str() : "unnamed") + "\n").c_str());
+    #endif
+
+            MeshPart part;
+            part.garmentSource = importer;
+            const std::string partName = mesh->mName.C_Str();
+            const bool extraSkin = partName.rfind("DX_Skin_", 0) == 0;
+            part.garment = partName == "DX_Shirt" || partName.rfind("DX_Wear_",0)==0;
+
+
+            if (part.garment) {
+                part.garmentName = partName;
+                part.garmentIndex = GetGarmentIndex(partName);
+                if (part.garmentIndex == UINT32_MAX && m_garmentIndices.size() < 32)
+                    part.garmentIndex = m_garmentIndices.emplace(partName,
+                        static_cast<uint32_t>(m_garmentIndices.size())).first->second;
             }
+            if (!LoadShapeKeys(device, *mesh, part)) return false;
+            part.indexCount = static_cast<int>(mesh->mNumFaces) * 3;
+            if (!extraSkin && !importer) m_totalIndexCount += part.indexCount;
 
-            // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
-            for (int b = 0; b < 4; ++b) {
-                v.boneIDs[b] = -1;
-                v.boneWeights[b] = 0.0f;
-            }
+            std::vector<VertexType> vertices;
+            vertices.reserve(mesh->mNumVertices);
 
-            vertices.push_back(v);
-        }
-
-        // Assign skin weights in one pass over Assimp's sparse bone weights.
-        // The old vertex -> bone -> weight search made large skinned GLBs appear frozen.
-        for (unsigned int b = 0; b < mesh->mNumBones; ++b)
-        {
-            const aiBone* bone = mesh->mBones[b];
-            auto boneIt = m_boneInfoMap.find(NormalizeBoneName(bone->mName.C_Str()));
-            if (boneIt == m_boneInfoMap.end())
-                continue;
-
-            const int boneIdx = boneIt->second.boneIndex;
-            for (unsigned int w = 0; w < bone->mNumWeights; ++w)
+            for (unsigned int j = 0; j < mesh->mNumVertices; ++j)
             {
-                const aiVertexWeight& influence = bone->mWeights[w];
-                if (influence.mVertexId >= vertices.size() || influence.mWeight <= 0.0f)
+                VertexType v = {};
+
+                v.position = XMFLOAT3(mesh->mVertices[j].x, mesh->mVertices[j].y, mesh->mVertices[j].z);
+                v.texture = mesh->HasTextureCoords(0) ? XMFLOAT2(mesh->mTextureCoords[0][j].x, mesh->mTextureCoords[0][j].y) : XMFLOAT2(0, 0);
+                v.normal = mesh->HasNormals() ? XMFLOAT3(mesh->mNormals[j].x, mesh->mNormals[j].y, mesh->mNormals[j].z) : XMFLOAT3(0, 1, 0);
+                if (mesh->HasTangentsAndBitangents()) {
+                    v.tangent = XMFLOAT3(mesh->mTangents[j].x, mesh->mTangents[j].y, mesh->mTangents[j].z);
+                    v.binormal = XMFLOAT3(mesh->mBitangents[j].x, mesh->mBitangents[j].y, mesh->mBitangents[j].z);
+                }
+
+                // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+                for (int b = 0; b < 4; ++b) {
+                    v.boneIDs[b] = -1;
+                    v.boneWeights[b] = 0.0f;
+                }
+
+                vertices.push_back(v);
+            }
+
+            // Assign skin weights in one pass over Assimp's sparse bone weights.
+            // The old vertex -> bone -> weight search made large skinned GLBs appear frozen.
+            for (unsigned int b = 0; b < mesh->mNumBones; ++b)
+            {
+                const aiBone* bone = mesh->mBones[b];
+                auto boneIt = m_boneInfoMap.find(NormalizeBoneName(bone->mName.C_Str()));
+                if (boneIt == m_boneInfoMap.end())
                     continue;
 
-                VertexType& vertex = vertices[influence.mVertexId];
-                int targetSlot = -1;
-                for (int slot = 0; slot < 4; ++slot) {
-                    if (vertex.boneIDs[slot] == -1) {
-                        targetSlot = slot;
-                        break;
-                    }
-                }
-
-                if (targetSlot == -1) {
-                    targetSlot = 0;
-                    for (int slot = 1; slot < 4; ++slot) {
-                        if (vertex.boneWeights[slot] < vertex.boneWeights[targetSlot])
-                            targetSlot = slot;
-                    }
-                    if (influence.mWeight <= vertex.boneWeights[targetSlot])
+                const int boneIdx = boneIt->second.boneIndex;
+                for (unsigned int w = 0; w < bone->mNumWeights; ++w)
+                {
+                    const aiVertexWeight& influence = bone->mWeights[w];
+                    if (influence.mVertexId >= vertices.size() || influence.mWeight <= 0.0f)
                         continue;
+
+                    VertexType& vertex = vertices[influence.mVertexId];
+                    int targetSlot = -1;
+                    for (int slot = 0; slot < 4; ++slot) {
+                        if (vertex.boneIDs[slot] == -1) {
+                            targetSlot = slot;
+                            break;
+                        }
+                    }
+
+                    if (targetSlot == -1) {
+                        targetSlot = 0;
+                        for (int slot = 1; slot < 4; ++slot) {
+                            if (vertex.boneWeights[slot] < vertex.boneWeights[targetSlot])
+                                targetSlot = slot;
+                        }
+                        if (influence.mWeight <= vertex.boneWeights[targetSlot])
+                            continue;
+                    }
+
+                    vertex.boneIDs[targetSlot] = boneIdx;
+                    vertex.boneWeights[targetSlot] = influence.mWeight;
+                }
+            }
+
+            for (VertexType& vertex : vertices)
+            {
+                const float sum = vertex.boneWeights[0] + vertex.boneWeights[1]
+                    + vertex.boneWeights[2] + vertex.boneWeights[3];
+                if (importer && (!std::isfinite(sum) || sum <= 0.0001f)) return false;
+                if (sum > 0.0001f) {
+                    for (int slot = 0; slot < 4; ++slot)
+                        vertex.boneWeights[slot] /= sum;
+                }
+                else {
+                    // Static vertices use their original position in the PBR vertex shader.
+                    for (int slot = 0; slot < 4; ++slot) {
+                        vertex.boneIDs[slot] = -1;
+                        vertex.boneWeights[slot] = 0.0f;
+                    }
+                }
+            }
+
+            // пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
+            std::vector<unsigned long> indices;
+            indices.reserve(part.indexCount);
+            for (unsigned int f = 0; f < mesh->mNumFaces; f++)
+                for (unsigned int k = 0; k < mesh->mFaces[f].mNumIndices; k++)
+                    indices.push_back(mesh->mFaces[f].mIndices[k]);
+
+            // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
+            D3D11_BUFFER_DESC vbDesc = { sizeof(VertexType) * (UINT)vertices.size(), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER };
+            D3D11_SUBRESOURCE_DATA vbData = { vertices.data() };
+            if (extraSkin) {
+                const size_t split=partName.find('|',8);
+                const auto owner=split==std::string::npos?std::string("DX_Shirt"):partName.substr(8,split-8);
+                const auto clip=partName.substr(split==std::string::npos?8:split+1);
+                auto shirt=std::find_if(m_meshParts.begin(),m_meshParts.end(),
+                    [&](const MeshPart& p){return p.garment && p.garmentName==owner;});
+                if (shirt == m_meshParts.end() || shirt->morphVertexCount != vertices.size()
+                    || shirt->indexCount != part.indexCount) return false;
+                auto& skin = shirt->garmentSkins[clip];
+                if (FAILED(device->CreateBuffer(&vbDesc, &vbData, skin.ReleaseAndGetAddressOf()))) return false;
+                continue;
+            }
+            if (FAILED(device->CreateBuffer(&vbDesc, &vbData, &part.vertexBuffer))) return false;
+
+            D3D11_BUFFER_DESC ibDesc = { sizeof(unsigned long) * (UINT)indices.size(), D3D11_USAGE_DEFAULT, D3D11_BIND_INDEX_BUFFER };
+            D3D11_SUBRESOURCE_DATA ibData = { indices.data() };
+            if (FAILED(device->CreateBuffer(&ibDesc, &ibData, &part.indexBuffer))) {
+                part.vertexBuffer->Release();
+                return false;
+            }
+
+            // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
+            if (mesh->mMaterialIndex >= 0 && mesh->mMaterialIndex < (int)source->mNumMaterials)
+            {
+                const aiMaterial* mat = source->mMaterials[mesh->mMaterialIndex];
+                part.texture = ExtractTexture_Internal(device, deviceContext, source, mat, aiTextureType_BASE_COLOR, aiTextureType_DIFFUSE);
+                part.normalMap = ExtractTexture_Internal(device, deviceContext, source, mat, aiTextureType_NORMALS, aiTextureType_HEIGHT);
+                part.metalness = ExtractTexture_Internal(device, deviceContext, source, mat, aiTextureType_METALNESS, aiTextureType_UNKNOWN);
+                part.roughness = ExtractTexture_Internal(device, deviceContext, source, mat, aiTextureType_DIFFUSE_ROUGHNESS, aiTextureType_UNKNOWN);
+
+                // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅ пїЅпїЅпїЅпїЅпїЅ, пїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
+                if (!part.texture && !m_Texture)
+                    part.texture = Create1x1SRVFromColor(device, GetPBRColorFromMaterial(mat, aiTextureType_BASE_COLOR));
+                if (!part.metalness) {
+                    float metallic = 0.0f;
+                    aiGetMaterialFloat(mat, AI_MATKEY_METALLIC_FACTOR, &metallic);
+                    part.metalness = Create1x1SRVFromColor(device, aiColor4D(metallic, metallic, metallic, 1.0f));
+                }
+                if (!part.roughness) {
+                    float roughness = 220.0f / 255.0f;
+                    if (aiGetMaterialFloat(mat, AI_MATKEY_ROUGHNESS_FACTOR, &roughness) != AI_SUCCESS)
+                        roughness = 220.0f / 255.0f;
+                    part.roughness = Create1x1SRVFromColor(device, aiColor4D(roughness, roughness, roughness, 1.0f));
                 }
 
-                vertex.boneIDs[targetSlot] = boneIdx;
-                vertex.boneWeights[targetSlot] = influence.mWeight;
-            }
-        }
+                // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅ
+                aiString alphaMode; mat->Get(AI_MATKEY_GLTF_ALPHAMODE, alphaMode);
+                float opacity = 1.0f, transmission = 0.0f;
+                aiGetMaterialFloat(mat, AI_MATKEY_OPACITY, &opacity);
+                aiGetMaterialFloat(mat, AI_MATKEY_TRANSMISSION_FACTOR, &transmission);
+                part.isTransparent = (std::string(alphaMode.C_Str()) == "BLEND") || (opacity < 0.999f) || (transmission > 0.01f);
+                part.opacity = opacity;
 
-        for (VertexType& vertex : vertices)
-        {
-            const float sum = vertex.boneWeights[0] + vertex.boneWeights[1]
-                + vertex.boneWeights[2] + vertex.boneWeights[3];
-            if (sum > 0.0001f) {
-                for (int slot = 0; slot < 4; ++slot)
-                    vertex.boneWeights[slot] /= sum;
+                float metallicFactor = 0.0f, ior = 1.0f;
+                aiGetMaterialFloat(mat, AI_MATKEY_METALLIC_FACTOR, &metallicFactor);
+                aiGetMaterialFloat(mat, AI_MATKEY_REFRACTI, &ior);
+                aiString matName; mat->Get(AI_MATKEY_NAME, matName);
+                std::string matNameStr = matName.C_Str();
+                std::transform(matNameStr.begin(), matNameStr.end(), matNameStr.begin(), ::tolower);
+
+                part.isGlass = part.isTransparent && (metallicFactor > 0.5f || transmission > 0.01f) ||
+                    matNameStr.find("glass") != std::string::npos ||
+                    (ior > 1.01f && metallicFactor > 0.5f);
+                if (part.isGlass && !part.isTransparent) part.isTransparent = true;
+                if (part.isGlass && part.opacity > 0.5f) part.opacity = 0.12f;
             }
-            else {
-                // Static vertices use their original position in the PBR vertex shader.
-                for (int slot = 0; slot < 4; ++slot) {
-                    vertex.boneIDs[slot] = -1;
-                    vertex.boneWeights[slot] = 0.0f;
+
+            if (part.garment && std::any_of(part.morphTargets.begin(), part.morphTargets.end(),
+                [](const auto& t){ return t.first == "DXCloth_0"; })) {
+                if(!readWardrobe){ReadFabricGlb(sourcePath,wardrobe);readWardrobe=true;}
+                auto found=wardrobe.find(partName);
+                if(found!=wardrobe.end()){
+                    fabricEnabled=true;
+                    auto cfg=found->second;
+                    cfg.freeEdge=part.morphTargets.size()>1 &&
+                        part.morphTargets[part.morphTargets.size()-2].first=="DXFlap";
+                    part.garmentSlot=fabrics.size();
+                    fabrics.push_back(cfg);
+                    importedFabrics.push_back(cfg);
+                    fabricFile=std::string(modelPath)+".fabric.json";
+                }
+                int slot=0;
+                for (auto name : {"mixamorig:Hips","mixamorig:LeftArm","mixamorig:RightArm","mixamorig:LeftUpLeg","mixamorig:RightUpLeg","mixamorig:Spine2"}) {
+                    auto it=m_boneInfoMap.find(NormalizeBoneName(name));
+                    if (it!=m_boneInfoMap.end()) m_shirtBones[slot]=it->second.boneIndex;
+                    ++slot;
                 }
             }
+            m_meshParts.push_back(std::move(part));
         }
+        return true;
+    };
+    if (!appendParts(m_scene, modelPath, nullptr)) return false;
 
-        // пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
-        std::vector<unsigned long> indices;
-        indices.reserve(part.indexCount);
-        for (unsigned int f = 0; f < mesh->mNumFaces; f++)
-            for (unsigned int k = 0; k < mesh->mFaces[f].mNumIndices; k++)
-                indices.push_back(mesh->mFaces[f].mIndices[k]);
-
-        // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
-        D3D11_BUFFER_DESC vbDesc = { sizeof(VertexType) * (UINT)vertices.size(), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER };
-        D3D11_SUBRESOURCE_DATA vbData = { vertices.data() };
-        if (FAILED(device->CreateBuffer(&vbDesc, &vbData, &part.vertexBuffer))) return false;
-
-        D3D11_BUFFER_DESC ibDesc = { sizeof(unsigned long) * (UINT)indices.size(), D3D11_USAGE_DEFAULT, D3D11_BIND_INDEX_BUFFER };
-        D3D11_SUBRESOURCE_DATA ibData = { indices.data() };
-        if (FAILED(device->CreateBuffer(&ibDesc, &ibData, &part.indexBuffer))) return false;
-
-        // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
-        if (mesh->mMaterialIndex >= 0 && mesh->mMaterialIndex < (int)m_scene->mNumMaterials)
+    // Kevin's exported parts share his vertex palette. Never load a second set of
+    // bone animations or change the vertex indices of an already imported body.
+    const std::filesystem::path bodyPath(modelPath);
+    const auto file = bodyPath.filename();
+    if (!m_meshParts.empty() && (file == "Kevin_Combat_Game.glb" ||
+        file == "Kevin_Outfit.glb" || file == "Kevin_ClothMotion.glb"))
+    {
+        const auto directory = bodyPath.parent_path().parent_path() / "equipment";
+        for (const auto& package : EquipmentPackages::Discover(directory))
         {
-            const aiMaterial* mat = m_scene->mMaterials[mesh->mMaterialIndex];
-            part.texture = ExtractTexture_Internal(device, deviceContext, m_scene, mat, aiTextureType_BASE_COLOR, aiTextureType_DIFFUSE);
-            part.normalMap = ExtractTexture_Internal(device, deviceContext, m_scene, mat, aiTextureType_NORMALS, aiTextureType_HEIGHT);
-            part.metalness = ExtractTexture_Internal(device, deviceContext, m_scene, mat, aiTextureType_METALNESS, aiTextureType_UNKNOWN);
-            part.roughness = ExtractTexture_Internal(device, deviceContext, m_scene, mat, aiTextureType_DIFFUSE_ROUGHNESS, aiTextureType_UNKNOWN);
-
-            // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅ пїЅпїЅпїЅпїЅпїЅ, пїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
-            if (!part.texture && !m_Texture)
-                part.texture = Create1x1SRVFromColor(device, GetPBRColorFromMaterial(mat, aiTextureType_BASE_COLOR));
-            if (!part.metalness) {
-                float metallic = 0.0f;
-                aiGetMaterialFloat(mat, AI_MATKEY_METALLIC_FACTOR, &metallic);
-                part.metalness = Create1x1SRVFromColor(device, aiColor4D(metallic, metallic, metallic, 1.0f));
+            const auto& name = package.definition.meshName;
+            if (GetGarmentIndex(name) != UINT32_MAX) continue; // embedded preview wins
+            if (m_garmentIndices.size() >= 32) {
+                OutputDebugStringA("Equipment: garment mask is full.\n");
+                break;
             }
-            if (!part.roughness) {
-                float roughness = 220.0f / 255.0f;
-                if (aiGetMaterialFloat(mat, AI_MATKEY_ROUGHNESS_FACTOR, &roughness) != AI_SUCCESS)
-                    roughness = 220.0f / 255.0f;
-                part.roughness = Create1x1SRVFromColor(device, aiColor4D(roughness, roughness, roughness, 1.0f));
+            const auto firstPart = m_meshParts.size();
+            const auto firstFabric = fabrics.size();
+            auto load = [&]() -> bool
+            {
+                auto importer = std::make_shared<Assimp::Importer>();
+                std::ifstream input(package.wornModel, std::ios::binary | std::ios::ate);
+                if (!input || input.tellg() <= 0) return false;
+                std::vector<char> bytes(static_cast<size_t>(input.tellg()));
+                if (!input.seekg(0).read(bytes.data(), bytes.size())) return false;
+                const auto* source = importer->ReadFileFromMemory(bytes.data(), bytes.size(),
+                    aiProcess_Triangulate | aiProcess_ConvertToLeftHanded | aiProcess_CalcTangentSpace |
+                    aiProcess_GenSmoothNormals | aiProcess_LimitBoneWeights, "glb");
+                if (!source || !source->mRootNode || !source->mNumMeshes ||
+                    (source->mFlags & AI_SCENE_FLAGS_INCOMPLETE)) return false;
+                for (unsigned j = 0; j < source->mNumMeshes; ++j)
+                {
+                    const auto* mesh = source->mMeshes[j];
+                    const std::string meshName = mesh->mName.C_Str();
+                    if (meshName != name && !meshName.starts_with("DX_Skin_" + name + "|")) return false;
+                    if (!mesh->HasBones() || !mesh->HasFaces() || !mesh->HasNormals() ||
+                        mesh->mPrimitiveTypes & (aiPrimitiveType_POINT | aiPrimitiveType_LINE)) return false;
+                    for (unsigned b = 0; b < mesh->mNumBones; ++b)
+                    {
+                        const auto* bone = mesh->mBones[b];
+                        if (!bone->mNumWeights) continue;
+                        const auto it = m_boneInfoMap.find(NormalizeBoneName(bone->mName.C_Str()));
+                        if (it == m_boneInfoMap.end() || it->second.boneIndex >= 128) return false;
+                        const auto bind = ConvertMatrix(bone->mOffsetMatrix);
+                        for (int row = 0; row < 4; ++row)
+                            for (int col = 0; col < 4; ++col)
+                                if (!std::isfinite(bind.m[row][col]) ||
+                                    std::abs(bind.m[row][col] - it->second.offsetMatrix.m[row][col]) > .001f)
+                                    return false;
+                    }
+                }
+                return appendParts(source, package.wornModel, importer) && m_meshParts.size() > firstPart;
+            };
+            bool loaded = false;
+            try { loaded = load(); }
+            catch (const std::exception& ex) { OutputDebugStringA(ex.what()); }
+            if (!loaded)
+            {
+                OutputDebugStringA(("Equipment: skipped incompatible or damaged " + name + "\n").c_str());
+                while (m_meshParts.size() > firstPart) {
+                    ReleaseMeshPart(m_meshParts.back());
+                    m_meshParts.pop_back();
+                }
+                m_garmentIndices.erase(name);
+                fabrics.resize(firstFabric);
+                importedFabrics.resize(firstFabric);
+                fabricEnabled = !fabrics.empty();
             }
-
-            // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅ
-            aiString alphaMode; mat->Get(AI_MATKEY_GLTF_ALPHAMODE, alphaMode);
-            float opacity = 1.0f, transmission = 0.0f;
-            aiGetMaterialFloat(mat, AI_MATKEY_OPACITY, &opacity);
-            aiGetMaterialFloat(mat, AI_MATKEY_TRANSMISSION_FACTOR, &transmission);
-            part.isTransparent = (std::string(alphaMode.C_Str()) == "BLEND") || (opacity < 0.999f) || (transmission > 0.01f);
-            part.opacity = opacity;
-
-            float metallicFactor = 0.0f, ior = 1.0f;
-            aiGetMaterialFloat(mat, AI_MATKEY_METALLIC_FACTOR, &metallicFactor);
-            aiGetMaterialFloat(mat, AI_MATKEY_REFRACTI, &ior);
-            aiString matName; mat->Get(AI_MATKEY_NAME, matName);
-            std::string matNameStr = matName.C_Str();
-            std::transform(matNameStr.begin(), matNameStr.end(), matNameStr.begin(), ::tolower);
-
-            part.isGlass = part.isTransparent && (metallicFactor > 0.5f || transmission > 0.01f) ||
-                matNameStr.find("glass") != std::string::npos ||
-                (ior > 1.01f && metallicFactor > 0.5f);
-            if (part.isGlass && !part.isTransparent) part.isTransparent = true;
-            if (part.isGlass && part.opacity > 0.5f) part.opacity = 0.12f;
         }
-
-        m_meshParts.push_back(part);
     }
 
     if (m_meshParts.empty()) {
@@ -1197,14 +1748,10 @@ void AssimpModelClass::Shutdown()
     OutputDebugStringA("[Shutdown] Cleaning up...\n");
 #endif
 
-    for (auto& part : m_meshParts) {
-        if (part.vertexBuffer) { part.vertexBuffer->Release(); part.vertexBuffer = nullptr; }
-        if (part.indexBuffer) { part.indexBuffer->Release(); part.indexBuffer = nullptr; }
-        if (part.texture) { part.texture->Release(); part.texture = nullptr; }
-        if (part.normalMap) { part.normalMap->Release(); part.normalMap = nullptr; }
-        if (part.metalness) { part.metalness->Release(); part.metalness = nullptr; }
-        if (part.roughness) { part.roughness->Release(); part.roughness = nullptr; }
-    }
+    for (auto& part : m_meshParts) ReleaseMeshPart(part);
+    fabricEnabled=false;
+    fabrics.clear();importedFabrics.clear();
+    std::fill_n(m_shirtBones,6,-1);
     m_meshParts.clear();
     m_cpuVertices.clear();
     m_cpuTriangles.clear();
@@ -1224,6 +1771,8 @@ void AssimpModelClass::Shutdown()
     m_totalIndexCount = 0;
     m_boundsCached = false;
     m_cachedSphereRadius = 0.0f;
+
+    m_garmentIndices.clear();
 }
 
 
@@ -2129,10 +2678,31 @@ namespace
     }
 }
 
+std::vector<std::pair<std::string, std::string>> AssimpModelClass::PreviewBoneLinks() const
+{
+    std::vector<std::pair<std::string, std::string>> links;
+    const auto visit = [&](auto&& self, const aiNode* node, std::string parent) -> void {
+        if (!node) return;
+        const auto name = NormalizeBoneName(node->mName.C_Str());
+        if (m_boneInfoMap.count(name)) {
+            if (!parent.empty()) links.emplace_back(parent, name);
+            parent = name;
+        }
+        for (unsigned i = 0; i < node->mNumChildren; ++i)
+            self(self, node->mChildren[i], parent);
+    };
+    if (m_scene) visit(visit, m_scene->mRootNode, {});
+    return links;
+}
+
 void AssimpModelClass::UpdateAnimation(AnimationComponent& animComp, float deltaTime)
 {
     if (!animComp.isPlaying) return;
     if (m_animations.empty() || animComp.animationIndex < 0 || animComp.animationIndex >= (int)m_animations.size()) return;
+    const bool profiling = AnimationProfile::enabled.load(std::memory_order_relaxed);
+    const auto modelStart = profiling ? AnimationProfile::Clock::now()
+        : AnimationProfile::TimePoint{};
+    AnimationProfile::Sample profileSample;
 
     const AnimationClip& anim = m_animations[animComp.animationIndex];
     // A single-frame stance is a valid pose and must be sampled on every equip.
@@ -2143,7 +2713,8 @@ void AssimpModelClass::UpdateAnimation(AnimationComponent& animComp, float delta
     const bool clampPeek = animComp.peekPlaybackDirection != 0 &&
         !animComp.socketPreviewEnabled;
     const int direction = clampPeek ? animComp.peekPlaybackDirection : 1;
-    animComp.currentTime += deltaTime * animComp.GetClipSpeed(anim.name) * direction;
+    const bool sourceOnly = animComp.socketPreviewEnabled && animComp.previewSourceOnly;
+    animComp.currentTime += deltaTime * (sourceOnly ? 1.0f : animComp.GetClipSpeed(anim.name)) * direction;
 
     // 2. пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
     float animDurationSec = anim.duration / ticksPerSecond;
@@ -2178,7 +2749,7 @@ void AssimpModelClass::UpdateAnimation(AnimationComponent& animComp, float delta
 
     // 5. пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ
     if (m_scene && m_scene->mRootNode) {
-        const AnimationClip* upper = GetAnimation(animComp.upperBodyAnimationIndex);
+        const AnimationClip* upper = sourceOnly ? nullptr : GetAnimation(animComp.upperBodyAnimationIndex);
         float upperTicks = 0.0f;
         if (upper) {
             animComp.upperBodyTime += deltaTime * animComp.GetClipSpeed(upper->name);
@@ -2192,12 +2763,73 @@ void AssimpModelClass::UpdateAnimation(AnimationComponent& animComp, float delta
             animComp.upperBodyTime = duration > 0.00001f ? fmodf(animComp.upperBodyTime, duration) : 0.0f;
             upperTicks = animComp.upperBodyTime * rate;
         }
+        const auto hierarchyStart = profiling ? AnimationProfile::Clock::now()
+            : AnimationProfile::TimePoint{};
+        auto& motion = animComp.motion;
+        if (animComp.socketPreviewEnabled || !motion.enabled)
+            motion = {};
+        else
+        {
+            // A new upper layer can arrive halfway through a start or stop.
+            // Finish the remaining lower-body blend from the current pose.
+            const float remaining = motion.base == animComp.animationIndex &&
+                motion.upper != animComp.upperBodyAnimationIndex ?
+                motion.legs - motion.elapsed : 0.0f;
+            motion.Begin(m_scene->mRootNode, animComp.animationIndex, animComp.upperBodyAnimationIndex);
+            if (remaining > 0) motion.legs = remaining;
+        }
         ReadNodeHierarchyToComponent(m_scene->mRootNode, XMMatrixIdentity(), anim,
             animTimeTicks, animComp.finalBoneMatrices, upper, upperTicks,
-            animComp.upperBodyRoot, false, &animComp.poseKeys,
-            &animComp.fistKeys,
-            animComp.poseVariant);
+            animComp.upperBodyRoot, false, sourceOnly ? nullptr : &animComp.poseKeys,
+            sourceOnly ? nullptr : &animComp.fistKeys,
+            animComp.poseVariant, profiling ? &profileSample : nullptr, motion.enabled ? &motion : nullptr);
+        if (profiling)
+            AnimationProfile::Add(AnimationProfile::hierarchyCpuNs,
+                AnimationProfile::Elapsed(hierarchyStart));
+        const auto modelIkStart = profiling ? AnimationProfile::Clock::now()
+            : AnimationProfile::TimePoint{};
 
+        if (m_shirtBones[0] >= 0 && (fabricEnabled || ShirtMotion::strengthPercent > 0)) {
+            auto marker = [&](int slot, float x, float y, float z) {
+                XMFLOAT3 p{x,y,z};
+                const size_t idx = m_shirtBones[slot];
+                if (idx < animComp.finalBoneMatrices.size())
+                    XMStoreFloat3(&p, XMVector3TransformCoord(XMLoadFloat3(&p),
+                        XMLoadFloat4x4(&animComp.finalBoneMatrices[idx])));
+                return p;
+            };
+            const auto hips=marker(0,0,1.24f,-.024f);
+            const auto left=marker(1,.36f,1.52f,.10f);
+            const auto right=marker(2,-.36f,1.52f,.10f);
+            if(fabricEnabled) {
+                const auto kneeL=marker(3,.18f,.64f,.027f);
+                const auto kneeR=marker(4,-.17f,.64f,.025f);
+                const auto chest=marker(5,0,1.82f,.078f);
+                animComp.outfitMotion.resize(fabrics.size());
+                for(size_t i=0;i<fabrics.size();++i){
+                    auto& state=animComp.outfitMotion[i];
+                    const auto& cfg=fabrics[i];
+                    if(cfg.strength<=0){ if(state.ready)state={}; continue; }
+                    float p[4]={hips.y+.28f*hips.z+.4f*hips.x,hips.x+.55f*hips.y,
+                        left.z+.4f*left.y,right.z+.4f*right.y};
+                    float anchor=hips.x+.55f*hips.y+.4f*hips.z;
+                    if(cfg.kind=="PANTS" || cfg.kind=="SKIRT"){
+                        p[2]=kneeL.z+.25f*kneeL.y;p[3]=kneeR.z+.25f*kneeR.y;
+                    }else if(cfg.kind=="CAPE" || cfg.kind=="SCARF"){
+                        p[2]=chest.x+chest.z;p[3]=-chest.x+chest.z;
+                        anchor=chest.x+.55f*chest.y+.4f*chest.z;
+                        p[0]=anchor;
+                    }
+                    bool reset=!state.ready;
+                    state.stepFabric(p,deltaTime,cfg);
+                    if(cfg.freeEdge)state.stepFlap(anchor,deltaTime,cfg,reset);
+                }
+            } else {
+                float p[4]={hips.x,hips.y+.28f*hips.z,left.z+.4f*left.y,right.z+.4f*right.y};
+                animComp.shirt.step(p,deltaTime);
+            }
+        } else if (animComp.shirt.ready) animComp.shirt={};
+        if (sourceOnly) return;
         // Apply authored hand and elbow targets after ordinary bone sampling.
         // The hand target determines reach; the pole target determines which
         // way the elbow points. Neither control translates a deform bone.
@@ -2285,6 +2917,22 @@ void AssimpModelClass::UpdateAnimation(AnimationComponent& animComp, float delta
                     targetTransform.r[3]);
             }
         }
+        if (profiling)
+            AnimationProfile::Add(AnimationProfile::modelIkCpuNs,
+                AnimationProfile::Elapsed(modelIkStart));
+    }
+    if (profiling)
+    {
+        AnimationProfile::Add(AnimationProfile::modelTotalCpuNs,
+            AnimationProfile::Elapsed(modelStart));
+        AnimationProfile::Add(AnimationProfile::channelLookupCpuNs,
+            profileSample.channelLookupNs);
+        AnimationProfile::Add(AnimationProfile::interpolationCpuNs,
+            profileSample.interpolationNs);
+        AnimationProfile::Add(AnimationProfile::fistCpuNs,
+            profileSample.fistNs);
+        AnimationProfile::Add(AnimationProfile::poseKeysCpuNs,
+            profileSample.poseKeysNs);
     }
     
 }
@@ -2318,6 +2966,40 @@ void AssimpModelClass::SetBoneMatricesFromComponent(ID3D11DeviceContext* context
 #endif
 }
 
+// A local spine pose is relative to the hips in its own clip.
+// Keep the lower layer's joint position, but rebase the upper rotation
+// into the current pelvis frame. Other masks retain local-space layering.
+template<class Sample>
+static XMMATRIX RebaseSpine(const aiNode* node, FXMMATRIX local,
+    const AssimpModelClass::AnimationClip& base, float baseTicks,
+    const AssimpModelClass::AnimationClip& overlay, float overlayTicks,
+    Sample sample)
+{
+    if (!node->mParent) return local;
+    const auto parent = NormalizeBoneName(node->mParent->mName.C_Str());
+    if (parent != "mixamorig:Hips" && parent != "Hips") return local;
+    using Channel = AssimpModelClass::BoneAnimationChannel;
+    const auto find = [&](const auto& clip) -> const Channel* {
+        for (const auto& channel : clip.channels)
+            if (channel.nodeName == parent && !channel.rotations.empty())
+                return &channel;
+        return nullptr;
+    };
+    const auto* lower = find(base);
+    const auto* upper = find(overlay);
+    if (!lower || !upper) return local;
+    const auto rotation = [&](const Channel* channel, float t) {
+        const auto& keys = channel->rotations;
+        return keys.size() == 1
+            ? XMMatrixRotationQuaternion(XMLoadFloat4(&keys.front().orientation))
+            : sample(keys, t);
+    };
+    XMMATRIX result = local * rotation(upper, overlayTicks)
+        * XMMatrixTranspose(rotation(lower, baseTicks));
+    result.r[3] = local.r[3];
+    return result;
+}
+
 void AssimpModelClass::ReadNodeHierarchyToComponent(
     const aiNode* node,
     const DirectX::XMMATRIX& parentTransform,
@@ -2327,7 +3009,8 @@ void AssimpModelClass::ReadNodeHierarchyToComponent(
     const AnimationClip* upperClip, float upperTime,
     const std::string& upperRoot, bool inUpperBody,
     const std::vector<AnimationPoseKey>* poseKeys,
-    const std::vector<AnimationFistKey>* fistKeys, int poseVariant) const
+    const std::vector<AnimationFistKey>* fistKeys, int poseVariant,
+    AnimationProfile::Sample* profile, MotionBlend* motion, bool torso) const
 {
     if (outMatrices.empty()) {
         return;
@@ -2343,17 +3026,24 @@ void AssimpModelClass::ReadNodeHierarchyToComponent(
 
     // пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
     const BoneAnimationChannel* channel = nullptr;
-    inUpperBody = inUpperBody || (upperClip && nodeName == NormalizeBoneName(upperRoot));
+    const bool layerStart = !inUpperBody && upperClip && nodeName == NormalizeBoneName(upperRoot);
+    inUpperBody = inUpperBody || layerStart;
     const auto& sampledClip = inUpperBody && upperClip ? *upperClip : anim;
     const float sampleTime = inUpperBody && upperClip ? upperTime : animTime;
+    const auto lookupStart = profile ? AnimationProfile::Clock::now()
+        : AnimationProfile::TimePoint{};
     for (const auto& ch : sampledClip.channels) {
         if (ch.nodeName == nodeName) {
             channel = &ch;
             break;
         }
     }
+    if (profile)
+        profile->channelLookupNs += AnimationProfile::Elapsed(lookupStart);
 
     // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
+    const auto interpolationStart = profile ? AnimationProfile::Clock::now()
+        : AnimationProfile::TimePoint{};
     if (channel) {
         XMMATRIX posMat = (channel->positions.size() >= 2) ? InterpolatePosition(channel->positions, sampleTime) :
             (channel->positions.empty() ? XMMatrixIdentity() : XMMatrixTranslation(channel->positions[0].position.x, channel->positions[0].position.y, channel->positions[0].position.z));
@@ -2364,12 +3054,24 @@ void AssimpModelClass::ReadNodeHierarchyToComponent(
 
         nodeTransform = scaleMat * rotMat * posMat;
     }
+    if (profile)
+        profile->interpolationNs += AnimationProfile::Elapsed(interpolationStart);
 
+    if (layerStart && channel && (nodeName == "mixamorig:Spine" || nodeName == "Spine"))
+        nodeTransform = RebaseSpine(node, nodeTransform, anim, animTime, *upperClip, upperTime,
+            [this](const auto& keys, float t) { return InterpolateRotation(keys, t); });
+
+    const auto fistStart = profile ? AnimationProfile::Clock::now()
+        : AnimationProfile::TimePoint{};
     const float fistRate = sampledClip.ticksPerSecond > 0.0f
         ? sampledClip.ticksPerSecond : 24.0f;
     nodeTransform = FistCorrectionForBone(nodeName, fistKeys,
         sampledClip.name, poseVariant, sampleTime / fistRate) * nodeTransform;
+    if (profile)
+        profile->fistNs += AnimationProfile::Elapsed(fistStart);
 
+    const auto poseStart = profile ? AnimationProfile::Clock::now()
+        : AnimationProfile::TimePoint{};
     if (poseKeys && !poseKeys->empty())
     {
         // Ключи JSON добавляют поправку к исходному GLB; соседние ключи
@@ -2425,7 +3127,48 @@ void AssimpModelClass::ReadNodeHierarchyToComponent(
                     lerp(p.y, q.y), lerp(p.z, q.z)) * nodeTransform;
         }
     }
+    if (profile)
+        profile->poseKeysNs += AnimationProfile::Elapsed(poseStart);
 
+    if (motion)
+    {
+        torso = torso || nodeName == upperRoot || nodeName == "mixamorig:Spine";
+        const size_t slot = motion->cursor++;
+        if (slot == motion->pose.size()) motion->pose.emplace_back();
+
+        if (motion->idleWeight > 0)
+        {
+            const float t = motion->idleTime + motion->personality * 41.0f;
+            const float w = motion->idleWeight;
+            if (nodeName == "mixamorig:Head")
+            {
+                // Glance occasionally, with a quiet interval between looks.
+                const float pulse = (std::max)(0.0f, sinf(t * 0.94f));
+                const float look = pulse * pulse * sinf(t * 0.47f + 0.8f);
+                nodeTransform = XMMatrixRotationRollPitchYaw(0.026f * w * sinf(t * 1.21f),
+                    0.20f * w * look, 0.024f * w * look) * nodeTransform;
+            }
+            else if (nodeName == "mixamorig:Spine1")
+                nodeTransform = XMMatrixRotationRollPitchYaw(0.012f * w * sinf(t * 1.69f),
+                    0.0f, 0.016f * w * sinf(t * 0.83f)) * nodeTransform;
+        }
+
+        // Blend local transforms before propagating to children. On interruption
+        // the next source is the last displayed pose, including any partial mix.
+        const float duration = torso ? motion->torso : motion->legs;
+        if (slot < motion->from.size() && motion->elapsed < duration)
+        {
+            const float u = motion->elapsed / duration;
+            const float w = u * u * (3.0f - 2.0f * u);
+            XMVECTOR s0, r0, p0, s1, r1, p1;
+            if (XMMatrixDecompose(&s0, &r0, &p0, XMLoadFloat4x4(&motion->from[slot])) &&
+                XMMatrixDecompose(&s1, &r1, &p1, nodeTransform))
+                nodeTransform = XMMatrixScalingFromVector(XMVectorLerp(s0, s1, w)) *
+                    XMMatrixRotationQuaternion(XMQuaternionSlerp(r0, r1, w)) *
+                    XMMatrixTranslationFromVector(XMVectorLerp(p0, p1, w));
+        }
+        XMStoreFloat4x4(&motion->pose[slot], nodeTransform);
+    }
     DirectX::XMMATRIX globalTransform = nodeTransform * parentTransform;
 
     // ?? пїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ пїЅ пїЅ пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
@@ -2460,7 +3203,7 @@ void AssimpModelClass::ReadNodeHierarchyToComponent(
     for (unsigned int i = 0; i < node->mNumChildren; ++i) {
         ReadNodeHierarchyToComponent(node->mChildren[i], globalTransform, anim, animTime, outMatrices,
             upperClip, upperTime, upperRoot, inUpperBody, poseKeys, fistKeys,
-            poseVariant);
+            poseVariant, profile, motion, torso);
     }
     
 }
@@ -2585,6 +3328,16 @@ void AssimpModelClass::DebugAnimationBinding(const AnimationClip& anim) {
     OutputDebugStringA("========== END BINDING DEBUG ==========\n");
 }
 
+uint32_t AssimpModelClass::GetGarmentIndex(const std::string& name) const
+{
+    auto it = m_garmentIndices.find(name);
+    
+    if (it != m_garmentIndices.end()) {
+        return it->second;
+    }
+    return UINT32_MAX;
+}
+
 bool AssimpModelClass::TryGetBoneModelTransform(
     const AnimationComponent& animComp,
     const std::string& boneName,
@@ -2650,8 +3403,9 @@ bool AssimpModelClass::TryGetAnimationNodeEditTransforms(
         const std::string rawName = node->mName.length > 0
             ? std::string(node->mName.C_Str(), node->mName.length) : std::string{};
         const std::string nodeName = NormalizeBoneName(rawName);
-        inUpperBody = inUpperBody || (upperClip &&
-            nodeName == NormalizeBoneName(animComp.upperBodyRoot));
+        const bool layerStart = !inUpperBody && upperClip &&
+            nodeName == NormalizeBoneName(animComp.upperBodyRoot);
+        inUpperBody = inUpperBody || layerStart;
         const AnimationClip& sampledClip = inUpperBody && upperClip
             ? *upperClip : baseClip;
         const float sampleTime = inUpperBody && upperClip ? upperTime : baseTime;
@@ -2687,6 +3441,9 @@ bool AssimpModelClass::TryGetAnimationNodeEditTransforms(
             baseLocal = scale * rotation * position;
         }
 
+        if (layerStart && channel && (nodeName == "mixamorig:Spine" || nodeName == "Spine"))
+            baseLocal = RebaseSpine(node, baseLocal, baseClip, baseTime, *upperClip, upperTime,
+                [this](const auto& keys, float t) { return InterpolateRotation(keys, t); });
         XMMATRIX correction = XMMatrixIdentity();
         const float rate = sampledClip.ticksPerSecond > 0.0f
             ? sampledClip.ticksPerSecond : 24.0f;

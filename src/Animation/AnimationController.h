@@ -1,11 +1,12 @@
 #pragma once
 #include "AnimationComponent.h"
+#include "Gameplay/Inventory/CarryPose.h"
 #include "Components.h"
 #include "ECSRegistry.h"
 #include "Gameplay/Combat/WeaponComponent.h"
-#include "Gameplay/AI/NpcCombatDecisionRules.h"
+#include "Gameplay/AI/Decisions/NpcCombatDecisionRules.h"
 #include "Gameplay/Player/PlayerComponents.h"
-#include "NPCComponents.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
 #include <algorithm>
 
 class CharacterAnimationControllerSystem
@@ -48,6 +49,7 @@ public:
                 // или неисполненный одноразовый запрос.
                 if (!registry.HasComponent<ActiveComponent>(entity))
                 {
+                    anim.motion = {};
                     anim.isPlaying = false;
                     anim.peekPlaybackDirection = 0;
                     anim.upperBodyAnimationIndex = -1;
@@ -126,7 +128,8 @@ public:
                         pistolEquipped = weapon->pistolPose;
                         bool fullBodyRifleAnimation = false;
 
-                        if (!pistolEquipped && aimMode == PlayerComponent::AimMode::Hip && anim.currentState == AnimationState::Idle)
+                        // Keep the same pelvis and foot cycle as the upper layer changes.
+                        if (!pistolEquipped && anim.currentState == AnimationState::Idle)
                         {
                             const int rifleHipIdle = resolve(AnimationState::RifleHipIdle);
                             if (rifleHipIdle >= 0)
@@ -136,8 +139,7 @@ public:
                             }
                         }
 
-                        if (!pistolEquipped && aimMode == PlayerComponent::AimMode::Hip &&
-                            anim.currentState == AnimationState::Walk)
+                        if (!pistolEquipped && anim.currentState == AnimationState::Walk)
                         {
                             const int rifleWalk = resolve(AnimationState::RifleWalk);
 
@@ -150,7 +152,11 @@ public:
 
                         if (!pistolEquipped && anim.currentState == AnimationState::Run)
                         {
-                            const int rifleRun = resolve(AnimationState::RifleRun);
+                            // Older scene files saved an empty run binding. Respect custom
+                            // clips, but prefer the matching locomotion over a static upper pose.
+                            int rifleRun = resolve(AnimationState::RifleRun);
+                            if (rifleRun < 0)
+                                rifleRun = model.FindAnimationIndexByName("Kevin_Rifle_Run");
                             if (rifleRun >= 0)
                             {
                                 base = rifleRun;
@@ -169,7 +175,7 @@ public:
                             if (binding) binding->index = index;
                             return index;
                         };
-                        upper = fullBodyRifleAnimation ? -1
+                        upper = fullBodyRifleAnimation && aimMode == PlayerComponent::AimMode::Hip ? -1
                             : resolveWeaponClip(AnimationState::RifleIdle,
                                 weapon->rifleIdleAnimation);
                         if (pistolEquipped)
@@ -504,12 +510,54 @@ public:
                         // Обычный просмотр показывает целиком выбранный клип.
                         if (model.GetAnimation(anim.socketPreviewClip))
                             base = anim.socketPreviewClip;
-                        upper = -1;
+                        upper = anim.socketPreviewBlendEnabled && !anim.previewSourceOnly &&
+                            model.GetAnimation(anim.socketPreviewUpperClip)
+                            ? anim.socketPreviewUpperClip : -1;
                         anim.poseVariant = -1;
                     }
                 }
                 // Фиксируем выбранные слои. При смене верхнего клипа его таймлайн
                 // должен начаться с начала, иначе новая анимация прыгнет в середину.
+                if (!rifleEquipped && !anim.socketPreviewEnabled && !unarmedPunchActive &&
+                    anim.oneShotTimeRemaining <= 0 && !(player && player->meleeGuardActive))
+                {
+                    if (const auto* carry = registry.GetComponent<CarryPose>(entity))
+                    {
+                        int pose = carry->raised ? model.FindAnimationIndexBySemanticName(carry->raisedClip) : -1;
+                        if (pose < 0) pose = model.FindAnimationIndexBySemanticName(carry->clip);
+                        if (pose >= 0) upper = pose;
+                    }
+                }
+                auto& blend = anim.motion;
+                const auto moving = [](AnimationState state) {
+                    return state == AnimationState::Walk || state == AnimationState::Run ||
+                        state == AnimationState::CrouchWalk || state == AnimationState::CrouchRifleWalk ||
+                        state == AnimationState::CrouchPistolWalk;
+                };
+                const bool stride = moving(anim.currentState);
+                const bool wasMoving = moving(previousState);
+                const bool briefAction = unarmedPunchActive || anim.oneShotTimeRemaining > 0 ||
+                    anim.rifleShotTimeRemaining > 0 || (player && player->punchActive);
+                blend.enabled = !anim.socketPreviewEnabled;
+                blend.bodySeconds = stride && wasMoving ? 0.13f : stride ? 0.16f :
+                    previousState == AnimationState::Run ? 0.28f : 0.22f;
+                blend.armSeconds = rifleEquipped && upper != anim.upperBodyAnimationIndex
+                    ? (upper >= 0 ? 0.24f : 0.32f) : blend.bodySeconds + 0.05f;
+                // Short authored actions must retain their first frames.
+                if (briefAction) blend.armSeconds = 0.035f;
+                if (anim.peekPlaybackDirection) blend.bodySeconds = blend.armSeconds = 0.08f;
+                if (npcBrain && !player && blend.enabled && deltaTime > 0)
+                {
+                    const bool calm = !movement.isMoving && !anim.crouchPose &&
+                        anim.currentState == AnimationState::Idle && upper < 0 && !briefAction &&
+                        (npcBrain->state == NpcState::Idle || npcBrain->state == NpcState::Stopped ||
+                         npcBrain->state == NpcState::Wandering || npcBrain->state == NpcState::WaitingForDoor);
+                    blend.personality = float((entity * 2654435761u) >> 16) / 65536.0f;
+                    blend.idleTime = fmodf(blend.idleTime + deltaTime *
+                        (0.91f + 0.18f * blend.personality), 3600.0f);
+                    blend.idleWeight = std::clamp(blend.idleWeight +
+                        deltaTime * (calm ? 1.4f : -5.0f), 0.0f, 1.0f);
+                }
                 if (anim.upperBodyAnimationIndex != upper)
                     anim.upperBodyTime = 0.0f;
                 anim.upperBodyAnimationIndex = upper;
@@ -517,8 +565,17 @@ public:
                 anim.isPlaying = base >= 0;
                 if (anim.animationIndex != base)
                 {
+                    float start = 0;
+                    const auto* oldClip = model.GetAnimation(anim.animationIndex);
+                    const auto* newClip = model.GetAnimation(base);
+                    if (stride && wasMoving && blend.enabled && oldClip && newClip && !blend.pose.empty())
+                    {
+                        const float duration = GetClipDurationSeconds(*oldClip);
+                        if (duration > 0.00001f)
+                            start = fmodf(anim.currentTime / duration, 1.0f) * GetClipDurationSeconds(*newClip);
+                    }
                     anim.animationIndex = base;
-                    anim.currentTime = 0.0f;
+                    anim.currentTime = start;
                 }
             });
     }

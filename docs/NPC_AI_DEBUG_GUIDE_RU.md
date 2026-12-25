@@ -21,13 +21,13 @@
 
 1. `NpcCombatSystem.h` — личное зрение, выбор живого врага и обновление памяти
    только после подтверждённого raycast.
-2. `src/Gameplay/AI/NpcEngagementPosition.h` — фиксация обычной огневой позиции
+2. `src/Gameplay/AI/Combat/NpcEngagementPosition.h` — фиксация обычной огневой позиции
    и короткое ожидание после потери видимости.
 3. `NpcTacticalDecisionSystem.h` — решение, нужен ли защитный манёвр и какой
    стиль сейчас активен.
 4. `NpcCoverQuery.h` — геометрия: какие точки защищают, достижимы и дают линию
    огня из peekPosition.
-5. `src/Gameplay/AI/NpcCoverTransitionDecision.h` — сравнение текущего укрытия A
+5. `src/Gameplay/AI/Cover/NpcCoverTransitionDecision.h` — сравнение текущего укрытия A
    с альтернативой B и штраф опасной перебежки.
 6. `NpcCoverSystem.h` — жизненный цикл: назначение, путь, ожидание, peek,
    возврат и только затем возможная смена.
@@ -178,8 +178,8 @@ BFS комнат -> следующая дверь/finalTarget -> NavMesh path в
 
 Вся сторонняя реализация находится в двух отдельных файлах:
 
-- `src/Gameplay/AI/NpcNavMeshSystem.h` — маленький интерфейс и отключаемые stub-функции;
-- `src/Gameplay/AI/NpcNavMeshSystem.cpp` — единственный файл, который включает
+- `src/Gameplay/AI/Navigation/NpcNavMeshSystem.h` — маленький интерфейс и отключаемые stub-функции;
+- `src/Gameplay/AI/Navigation/NpcNavMeshSystem.cpp` — единственный файл, который включает
   заголовки Recast/Detour, запекает комнаты и хранит локальные пути.
 
 `RoomComponent` задаёт только логическую область комнаты. Реальная поверхность

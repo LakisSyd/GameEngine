@@ -1,10 +1,15 @@
 #pragma once
 #include <algorithm>
+#include <future>
+#include <thread>
+#include <vector>
 #include "ECSRegistry.h"
 #include "ECSTypes.h"
 #include "assimpmodelclass.h"
 #include "AnimationComponent.h"
+#include "Animation/AnimationProfile.h"
 #include "Gameplay/Player/PlayerComponents.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
 
 class AnimationSystem {
 public:
@@ -17,10 +22,22 @@ public:
         auto& animPool = registry.GetComponents<AnimationComponent>();
         auto& meshPool = registry.GetComponents<MeshRendererComponent>();
 
+        struct NpcPoseTask {
+            AssimpModelClass* model;
+            AnimationComponent* animation;
+            float deltaTime;
+        };
+        std::vector<NpcPoseTask> npcPoses;
+
         // World characters own animation time. First-person copies are sampled
         // in a second pass so iteration order cannot put them one frame ahead.
         for (auto& [entity, animComp] : animPool)
         {
+            // Prefab/disabled actors can keep isPlaying in their authored
+            // component. They are absent from Play and do not need a costly
+            // skeleton sample until reactivated.
+            if (!registry.HasComponent<ActiveComponent>(entity) &&
+                entity != previewEntity) continue;
             if (auto* firstPerson = registry.GetComponent<FirstPersonViewComponent>(entity))
             {
                 if (firstPerson->syncAnimation)
@@ -54,6 +71,16 @@ public:
             // character advances on the editor clock; all other poses stay put.
             const float clipDeltaTime = entity == previewEntity &&
                 animComp.socketPreviewEnabled ? previewDeltaTime : deltaTime;
+            animComp.motion.step = (std::max)(0.0f, clipDeltaTime);
+            if (registry.HasComponent<NPCComponent>(entity) &&
+                !animComp.socketPreviewEnabled)
+            {
+                // The model's animation data is read-only during sampling;
+                // each NPC writes only its own AnimationComponent. Collect
+                // work now, then join before FP copies or IK read the poses.
+                npcPoses.push_back({mesh->model, &animComp, clipDeltaTime});
+                continue;
+            }
             mesh->model->UpdateAnimation(animComp,
                 animComp.socketPreviewEnabled && !animComp.socketPreviewPlaying
                     ? 0.0f : clipDeltaTime);
@@ -91,8 +118,49 @@ public:
             }
         }
 
+        const auto sampleNpcRange = [&](size_t begin, size_t end)
+        {
+            for (size_t i = begin; i < end; ++i)
+                npcPoses[i].model->UpdateAnimation(
+                    *npcPoses[i].animation, npcPoses[i].deltaTime);
+        };
+        const size_t hardwareThreads = (std::max)(1u,
+            std::thread::hardware_concurrency());
+        const bool profiling = AnimationProfile::enabled.load(std::memory_order_relaxed);
+        const auto npcStart = profiling ? AnimationProfile::Clock::now()
+            : AnimationProfile::TimePoint{};
+        const size_t workerCount = (std::min)(npcPoses.size(),
+            (std::min)(size_t{4}, hardwareThreads));
+        if (workerCount < 2)
+            sampleNpcRange(0, npcPoses.size());
+        else
+        {
+            // Bounded workers avoid creating one thread per NPC in crowded
+            // scenes. The caller also samples a share of the NPCs.
+            const size_t chunk = (npcPoses.size() + workerCount - 1) /
+                workerCount;
+            std::vector<std::future<void>> pending;
+            pending.reserve(workerCount - 1);
+            for (size_t worker = 1; worker < workerCount; ++worker)
+            {
+                const size_t begin = worker * chunk;
+                const size_t end = (std::min)(begin + chunk, npcPoses.size());
+                if (begin < end)
+                    pending.push_back(std::async(std::launch::async,
+                        sampleNpcRange, begin, end));
+            }
+            sampleNpcRange(0, (std::min)(chunk, npcPoses.size()));
+            for (auto& task : pending)
+                task.get();
+        }
+        if (profiling)
+            AnimationProfile::Add(AnimationProfile::npcBatchWallNs,
+                AnimationProfile::Elapsed(npcStart));
+
         for (auto& [entity, animComp] : animPool)
         {
+            if (!registry.HasComponent<ActiveComponent>(entity) &&
+                entity != previewEntity) continue;
             auto* firstPerson = registry.GetComponent<FirstPersonViewComponent>(entity);
             if (!firstPerson || !firstPerson->syncAnimation)
                 continue;
@@ -258,6 +326,11 @@ public:
                 continue;
             }
 
+            // FP has its own skeleton cache, but uses the same transition clock.
+            animComp.motion.enabled = sourceAnim->motion.enabled;
+            animComp.motion.step = sourceAnim->motion.step;
+            animComp.motion.bodySeconds = sourceAnim->motion.bodySeconds;
+            animComp.motion.armSeconds = sourceAnim->motion.armSeconds;
             animComp.currentState = sourceAnim->currentState;
             animComp.currentTime = sourceAnim->currentTime;
             animComp.isPlaying = sourceAnim->isPlaying;

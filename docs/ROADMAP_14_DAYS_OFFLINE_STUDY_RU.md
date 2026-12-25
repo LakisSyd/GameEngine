@@ -108,7 +108,7 @@ Save/load + incident log
 - `src/Core/ApplicationClass.cpp`;
 - `src/Editor/EditorUI.cpp`;
 - `src/Gameplay/Player/CharacterControllerSystem.h`;
-- `src/Gameplay/AI/NpcNavMeshSystem.cpp`;
+- `src/Gameplay/AI/Navigation/NpcNavMeshSystem.cpp`;
 - `src/Core/PhysicsWorld.h`.
 
 Найди `m_stepIndex`, grounded, current/previous physics transform и debug status NPC.

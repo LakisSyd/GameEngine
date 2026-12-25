@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cmath>
+#include <fstream>
+#include "Json/json.hpp"
 
 #include "ECSRegistry.h"
 #include "Components.h"
@@ -10,6 +12,11 @@
 
 class FirstPersonViewSystem
 {
+    struct FramingHistory
+    {
+        int base = -1, upper = -1;
+        DirectX::XMFLOAT3 position{}, rotation{}, startPosition{}, startRotation{};
+    };
 public:
     static void UpdateCameraAnchors(
         ECSRegistry& registry,
@@ -88,7 +95,8 @@ public:
                     else if (armsMesh && armsMesh->model)
                     {
                         const auto* clip = armsMesh->model->GetAnimation(
-                            armsAnimation->socketPreviewClip);
+                            armsAnimation->socketPreviewBlendEnabled && !armsAnimation->previewSourceOnly
+                                ? armsAnimation->socketPreviewUpperClip : armsAnimation->socketPreviewClip);
                         if (clip) clipName = clip->name;
                     }
                 }
@@ -116,6 +124,26 @@ public:
                 }
                 if (ownerAnimation && !clipName.empty())
                 {
+                    // Stabilize only the view model. Leave enough vertical motion
+                    // for the stride and keep manual clip offsets additive.
+                    static const auto framing = []() -> nlohmann::json {
+                        std::ifstream input("assets/model/Kevin_Combat_Game.framing.json");
+                        if (!input) return {};
+                        return nlohmann::json::parse(input, nullptr, false);
+                    }();
+                    if (armsAnimation && armsMesh && armsMesh->model &&
+                        framing.is_object() && framing.contains(clipName) &&
+                        framing[clipName].is_number())
+                    {
+                        DirectX::XMMATRIX wrist;
+                        const float target = framing[clipName].get<float>();
+                        if (std::isfinite(target) && armsMesh->model->TryGetBoneModelTransform(
+                            *armsAnimation, "mixamorig:RightHand", wrist))
+                        {
+                            const float dy = target - DirectX::XMVectorGetY(wrist.r[3]);
+                            cameraOffset.y += std::clamp(0.82f * dy, -0.5f, 0.75f) * viewModel.scale.y;
+                        }
+                    }
                     const auto findOffset = [&](const std::string& name, int clipVariant)
                         -> const FirstPersonClipOffset*
                     {
@@ -151,6 +179,39 @@ public:
                         rotationOffset.y += DirectX::XMConvertToRadians(selected->rotation.y);
                         rotationOffset.z += DirectX::XMConvertToRadians(selected->rotation.z);
                     }
+                }
+
+                // The wrist already blends, but per-clip camera corrections also
+                // change at a cut. Reuse the pose clock even on repeated camera updates.
+                if (armsAnimation)
+                {
+                    const auto& m = armsAnimation->motion;
+                    auto* history = registry.GetComponent<FramingHistory>(entity);
+                    if (!history)
+                    {
+                        registry.AddComponent(entity, FramingHistory{});
+                        history = registry.GetComponent<FramingHistory>(entity);
+                    }
+                    if (m.enabled && !m.from.empty() && m.elapsed < m.torso && history->base >= 0)
+                    {
+                        if (history->base != m.base || history->upper != m.upper)
+                        {
+                            history->startPosition = history->position;
+                            history->startRotation = history->rotation;
+                        }
+                        const float t = m.elapsed / m.torso;
+                        const float w = t * t * (3.0f - 2.0f * t);
+                        const auto mix = [w](const DirectX::XMFLOAT3& a, DirectX::XMFLOAT3& b) {
+                            DirectX::XMStoreFloat3(&b, DirectX::XMVectorLerp(
+                                DirectX::XMLoadFloat3(&a), DirectX::XMLoadFloat3(&b), w));
+                        };
+                        mix(history->startPosition, cameraOffset);
+                        mix(history->startRotation, rotationOffset);
+                    }
+                    history->base = m.base;
+                    history->upper = m.upper;
+                    history->position = cameraOffset;
+                    history->rotation = rotationOffset;
                 }
 
                 const DirectX::XMVECTOR worldOffset =

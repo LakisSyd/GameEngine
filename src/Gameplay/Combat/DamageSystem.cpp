@@ -1,12 +1,13 @@
 #include "DamageSystem.h"
+#include "Physics/CharacterRagdoll.h"
 #include "PlayerComponents.h"
-#include "NPCComponents.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
 #include "Components.h"
 #include "Gameplay/Repair/RepairComponent.h"
 #include "Gameplay/Repair/RuntimeMeshDamageComponent.h"
 #include "Gameplay/Ship/DecompressionSourceComponent.h"
 #include "Gameplay/Combat/WeaponComponent.h"
-#include "Gameplay/AI/NpcCombatDecisionRules.h"
+#include "Gameplay/AI/Decisions/NpcCombatDecisionRules.h"
 #include <Gameplay/Effects/ParticleSystem.h>
 #include <Gameplay/Effects/ExplosionSystem.h>
 #include <algorithm>
@@ -161,6 +162,30 @@ void DamageSystem::Update(
         if (!registry.HasComponent<ActiveComponent>(damageEvent.target))
             continue;
 
+        // Последняя защита от дружественной пули NPC: даже если новый путь
+        // оружия когда-нибудь обойдёт проверку окончательного луча, событие
+        // от винтовки союзника не должно ранить персонажа и запускать реакцию
+        // на попадание. Прочие источники урона сохраняют свои правила.
+        if (damageEvent.source != INVALID_ENTITY &&
+            registry.HasComponent<WeaponComponent>(damageEvent.source))
+        {
+            Entity shooter = damageEvent.source;
+            if (const auto* owner = registry.GetComponent<WeaponOwnerComponent>(shooter))
+                shooter = owner->owner;
+            if (registry.HasComponent<NPCComponent>(shooter) &&
+                registry.GetComponent<CharacterVitalsComponent>(damageEvent.target))
+            {
+                const auto* shooterFaction =
+                    registry.GetComponent<FactionComponent>(shooter);
+                const auto* targetFaction =
+                    registry.GetComponent<FactionComponent>(damageEvent.target);
+                if (shooterFaction && targetFaction &&
+                    GetFactionRelation(shooterFaction->faction,
+                        targetFaction->faction) == FactionRelation::Friendly)
+                    continue;
+            }
+        }
+
         // Бессмертие запрещает уменьшать здоровье, но не отменяет реакцию
         // на обычное попадание. silentKill — единственное исключение:
         // будущая stealth-атака нанесёт урон, но не включит боевую тревогу.
@@ -244,6 +269,20 @@ void DamageSystem::Update(
             continue;
 
         ApplyCharacterBodyDamage(registry, damageEvent);
+        if (damageEvent.damageAmount > 0.0f &&
+            (registry.HasComponent<PlayerComponent>(damageEvent.target) ||
+                registry.HasComponent<NPCComponent>(damageEvent.target)))
+        {
+            if (auto* vitals = registry.GetComponent<CharacterVitalsComponent>(damageEvent.target);
+                vitals && vitals->health > 0.0f)
+            {
+                // Новое попадание открывает кровотечение и сбрасывает уже
+                // начатую перевязку. Тяжёлый удар кровит быстрее.
+                vitals->bleedingRate = (std::max)(vitals->bleedingRate,
+                    std::clamp(damageEvent.damageAmount * 0.025f, 0.2f, 2.0f));
+                vitals->firstAidProgress = 0.0f;
+            }
+        }
 
         if (registry.HasComponent<PlayerComponent>(damageEvent.target))
         {
@@ -251,6 +290,8 @@ void DamageSystem::Update(
             {
                 vitals->health -= damageEvent.damageAmount;
                 vitals->Normalize();
+                if (vitals->health <= 0.0f)
+                    FallenCharacter::Begin(registry, damageEvent.target);
             }
             continue;
         }
@@ -264,7 +305,7 @@ void DamageSystem::Update(
             vitals->health -= damageEvent.damageAmount;
             vitals->Normalize();
             if (vitals->health <= 0.0f)
-                registry.RemoveComponent<ActiveComponent>(damageEvent.target);
+                FallenCharacter::Begin(registry, damageEvent.target);
             continue;
         }
 
@@ -403,7 +444,7 @@ void DamageSystem::Update(
             damageable->health = npcVitals->health;
             damageable->Normalize();
             if (npcVitals->health <= 0.0f)
-                registry.RemoveComponent<ActiveComponent>(damageEvent.target);
+                FallenCharacter::Begin(registry, damageEvent.target);
         }
         else
         {
@@ -411,6 +452,7 @@ void DamageSystem::Update(
             damageable->Normalize();
         }
 
+        if (npcVitals) continue;
         if (wasAlive && !damageable->IsAlive())
         {
             ExplosionSystem::Emit(

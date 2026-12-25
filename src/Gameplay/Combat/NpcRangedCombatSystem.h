@@ -4,11 +4,11 @@
 #include "WeaponSystem.h"
 
 // Здесь объявлены компоненты NPC, его мозга, тактики и боевого состояния.
-#include "NPCComponents.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
 
 // Общие правила определяют, разрешена ли NPC стрельба во время движения.
-#include "Gameplay/AI/NpcCombatDecisionRules.h"
-#include "Gameplay/AI/NpcCombatModules.h"
+#include "Gameplay/AI/Decisions/NpcCombatDecisionRules.h"
+#include "Gameplay/AI/Components/NpcCombatModules.h"
 
 // WeaponIKSystem нужен для вычисления положения оружия в руке NPC.
 #include "Animation/WeaponIKSystem.h"
@@ -109,6 +109,14 @@ public:
 
                 const auto* movement = registry.GetComponent<CharacterMovement>(npc);
                 auto* tactical = registry.GetComponent<NpcTacticalComponent>(npc);
+                if (tactical)
+                {
+                    // Сигнал относится только к последней фактической проверке
+                    // выстрела. Если союзник вышел из луча, старый запрет не
+                    // должен продолжать перестраивать позицию стрелка.
+                    tactical->friendlyFireBlocked = false;
+                    tactical->friendlyFireBlocker = INVALID_ENTITY;
+                }
                 const bool sprinting = movement && NpcCombatDecisionRules::IsSprinting(*movement);
                 if (sprinting)
                 {
@@ -487,11 +495,8 @@ public:
                     ownBody,
                     fireLane);
 
-                // Если первым пересечён живой NPC дружественной фракции,
-                // удерживаем огонь. Вражеская цель эту проверку проходит.
-                const auto* blockingNpc =
-                    registry.GetComponent<NPCComponent>(fireLane.entity);
-
+                // Если первым пересечён живой персонаж дружественной фракции,
+                // удерживаем огонь. Проверка включает и союзного игрока.
                 const auto* blockingVitals =
                     registry.GetComponent<CharacterVitalsComponent>(fireLane.entity);
 
@@ -499,7 +504,6 @@ public:
                     registry.GetComponent<FactionComponent>(fireLane.entity);
 
                 const bool friendlyInFireLane =
-                    blockingNpc &&
                     blockingVitals &&
                     blockingVitals->health > 0.0f &&
                     allyFaction &&
@@ -510,6 +514,14 @@ public:
                 if (friendlyInFireLane)
                 {
                     combat.rangedStatus = "Holding fire: ally in firing lane";
+                    if (tactical)
+                    {
+                        // Это сигнал для следующего тактического тика, а не
+                        // приказ двигаться прямо из системы оружия. StateSystem
+                        // проверит роль и построит боковой маршрут отдельно.
+                        tactical->friendlyFireBlocked = true;
+                        tactical->friendlyFireBlocker = fireLane.entity;
+                    }
                     return;
                 }
 
@@ -518,6 +530,7 @@ public:
 
                 // WeaponSystem выполняет собственные оружейные проверки,
                 // создаёт выстрел и передаёт попадание в DamageSystem.
+                Entity blockedFriendly = INVALID_ENTITY;
                 const bool fired = WeaponSystem::TryFire(
                     registry,
                     npc,
@@ -528,10 +541,30 @@ public:
                     debugRenderer,
                     debugSettings,
                     device,
-                    jobs);
+                    jobs,
+                    &blockedFriendly);
+                if (blockedFriendly != INVALID_ENTITY)
+                {
+                    // Разброс изменил окончательный луч уже внутри оружия.
+                    // Сообщаем тактике о новом союзнике в линии огня и не
+                    // выдаём удержанный спуск за состоявшийся выстрел.
+                    weapon->triggerHeld = false;
+                    combat.rangedStatus = "Holding fire: ally in spread shot";
+                    if (tactical)
+                    {
+                        tactical->friendlyFireBlocked = true;
+                        tactical->friendlyFireBlocker = blockedFriendly;
+                        tactical->lastShotWasSuppression = false;
+                    }
+                    return;
+                }
                 if (tactical)
                 {
                     tactical->lastShotWasSuppression = fired && suppressing;
+                    // Прикрытие для перестроения подтверждает только оружие:
+                    // состояние Attacking само по себе ещё не означает огонь.
+                    if (fired)
+                        tactical->recentConfirmedShotTime = 1.25f;
                     if (fired && suppressing)
                         --tactical->suppressionShotsRemaining;
                 }

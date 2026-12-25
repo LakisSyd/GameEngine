@@ -53,6 +53,7 @@ struct WeaponComponent
 	std::string visualModelPath = "assets/model/Rifle_M4_CC0.glb";
 	// Empty means scene values only. A named profile loads from assets/config/weapons/.
 	std::string gripProfileName;
+    bool foyeGrip = false, separateFPGrip = false; // Runtime source, never serialized.
 	std::string rightHandBone = "mixamorig:RightHand";
 	std::string rifleIdleAnimation = "Kevin_Aim_Rifle";
 	std::string rifleGunAnimation = "Kevin_Aim_Shoot_R";

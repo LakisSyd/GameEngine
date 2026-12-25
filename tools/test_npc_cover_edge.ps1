@@ -36,11 +36,11 @@ function Set-Field($Record, [string]$Name, $Value) {
     $Record | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
 }
 
-$arena = Get-Content -LiteralPath (Join-Path $project 'CombatTrainingGround.json') -Raw |
+$arena = Get-Content -LiteralPath (Join-Path $project 'levels/CombatTrainingGround.json') -Raw |
     ConvertFrom-Json
 function Get-Record([scriptblock]$Condition, [string]$Name) {
     $records = @($arena.objects | Where-Object $Condition)
-    if ($records.Count -ne 1) { throw "Expected exactly one $Name in CombatTrainingGround.json." }
+    if ($records.Count -ne 1) { throw "Expected exactly one $Name in levels/CombatTrainingGround.json." }
     Copy-Record $records[0]
 }
 

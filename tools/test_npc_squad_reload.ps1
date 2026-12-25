@@ -32,7 +32,7 @@ function Clone($Value) {
 function Require([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw "$Message. See $OutputDirectory" }
 }
-$arena = Get-Content -LiteralPath (Join-Path $project 'CombatTrainingGround.json') -Raw -Encoding UTF8 |
+$arena = Get-Content -LiteralPath (Join-Path $project 'levels/CombatTrainingGround.json') -Raw -Encoding UTF8 |
     ConvertFrom-Json
 $floor = $arena.objects | Where-Object object_name -eq 'Combat Arena Floor'
 $wall = $arena.objects | Where-Object object_name -eq 'Central High Wall'

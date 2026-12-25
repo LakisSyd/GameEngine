@@ -17,7 +17,7 @@
 
 #include "../../WorldEventLog.h"
 #include "RepairComponent.h"
-#include "Gameplay/AI/CrewTaskCoordinator.h"
+#include "Gameplay/AI/Crew/CrewTaskCoordinator.h"
 
 
 namespace{

@@ -5,7 +5,7 @@ column-vector matrices and Z-up coordinates. Socket positions are in metres in
 the normalized 2.2 m game rig, never in the large authoring rig's units.
 """
 
-from math import asin, atan2, cos, pi, sin
+from math import atan2, cos, pi, sin
 
 from mathutils import Matrix, Vector
 import json
@@ -55,9 +55,14 @@ def blender_local_to_engine(matrix):
     if min(scale) < 1e-7:
         raise ValueError("Socket transform has a zero scale")
     r = [[row[i][j] / scale[i] for j in range(3)] for i in range(3)]
-    pitch = asin(max(-1.0, min(1.0, -r[2][1])))
-    yaw = atan2(r[2][0], r[2][2])
-    roll = atan2(r[0][1], r[1][1])
+    # At a vertical handle pitch, only the combined yaw/roll is observable.
+    horizontal = (r[2][0]**2 + r[2][2]**2)**.5
+    pitch = atan2(-r[2][1], horizontal)
+    if horizontal < 1e-5:
+        yaw, roll = atan2(-r[0][2], r[0][0]), 0.0
+    else:
+        yaw = atan2(r[2][0], r[2][2])
+        roll = atan2(r[0][1], r[1][1])
     first = (pitch, yaw, roll)
     second = (pi - pitch, _wrapped(yaw - pi), _wrapped(roll - pi))
     rotation = min((first, second), key=lambda values: sum(abs(v) for v in values))

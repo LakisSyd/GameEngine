@@ -23,6 +23,7 @@
 #include <future>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <unordered_map>
 #include <unordered_set>
 #include "CharacterSpawnSystem.h"
@@ -39,18 +40,23 @@
 #include "Gameplay/Power/ShipPowerGridSystem.h"
 #include "Gameplay/Ship/ShipAlertSystem.h"
 #include "PlayerVitalsSystem.h"
+#include "Physics/CharacterRagdoll.h"
 #include "PlayerComponents.h"
 #include "Gameplay/Repair/RepairComponent.h"
 #include "Gameplay/Ship/RoomCullingSystem.h"
 #include "Gameplay/Lighting/SpotLightComponent.h"
 #include "Gameplay/Combat/WeaponComponent.h"
 #include "Gameplay/Player/FirstPersonViewSystem.h"
-#include "../../NPCComponents.h"
-#include "Gameplay/AI/NpcNavMeshSystem.h"
-#include "Gameplay/AI/CrewTaskCoordinator.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
+#include "Gameplay/AI/Navigation/NpcNavMeshSystem.h"
+#include "Gameplay/AI/Crew/CrewTaskCoordinator.h"
 #include "Gameplay/Interaction/TriggerZoneComponent.h"
 #include "Gameplay/Interaction/TriggerActionSystem.h"
-#include "Gameplay/Inventory/InventoryComponent.h"
+#include "Gameplay/Inventory/InventoryJson.h"
+#include "Gameplay/Inventory/ItemSpawn.h"
+#include "Gameplay/Inventory/EquipmentPackages.h"
+#include "Gameplay/Inventory/CarryPose.h"
+#include "PhysicsWorld.h"
 #include "Gameplay/Inventory/WeaponPickupSystem.h"
 namespace
 {
@@ -550,7 +556,7 @@ SceneManager::SceneManager()
     : m_defaultMaterial(nullptr)
     , m_mainModelFallback(nullptr)
 {
-    
+    EquipmentPackages::Merge(m_registry.Context<EquipmentRegistry>(), EquipmentPackages::Discover("assets/equipment"));
 }
 
 SceneManager::~SceneManager()
@@ -2072,6 +2078,48 @@ Entity SceneManager::SpawnObject(AssimpModelClass* model, float x, float y, floa
     return SpawnObject(std::move(desc));
 }
 
+AssimpModelClass* SceneManager::GetOrCreateModel(const std::string& path)
+{
+    if (!m_device || !m_deviceContext) return nullptr;
+    return GetOrCreateModel(path, m_device, m_deviceContext, "", false);
+}
+
+// Both the editor and G use this placement path. The caller supplies the ID
+// only after the world object is ready, so failure never consumes a held item.
+Entity SceneManager::SpawnItemPickup(const EquipmentDefinition& def,
+    const XMFLOAT3& position, const XMFLOAT3& velocity)
+{
+    if (!PhysicsWorld::Get().GetWorld()) return INVALID_ENTITY;
+    const bool marker = def.modelPath.empty();
+    SpawnObjectDesc desc;
+    desc.model = GetOrCreateModel(marker ? "assets/model/cube.obj" : def.modelPath);
+    if (!desc.model) return INVALID_ENTITY;
+    desc.position = position;
+    if (marker) desc.scale = { .16f, .08f, .12f };
+    desc.name = def.name;
+    desc.addInteraction = true;
+    desc.interaction.enabled = true;
+    desc.interaction.maxDistance = 3.f;
+    desc.interaction.prompt = "Take " + def.name;
+    desc.addRigidBody = true;
+    desc.rigidBody.shapeType = RigidBodyComponent::Box;
+    desc.rigidBody.isDynamic = true;
+    desc.rigidBody.mass = (std::max)(.05f, def.weight);
+    desc.rigidBody.useManualSize = false;
+
+    const Entity target = SpawnObject(std::move(desc));
+    if (target == INVALID_ENTITY) return INVALID_ENTITY;
+    auto* rigid = m_registry.GetComponent<RigidBodyComponent>(target);
+    if (!rigid || !rigid->body)
+    {
+        RemoveObject(target);
+        return INVALID_ENTITY;
+    }
+    rigid->body->setLinearVelocity(btVector3(velocity.x, velocity.y, velocity.z));
+    m_registry.AddComponent<ItemPickupComponent>(target, ItemPickupComponent{});
+    return target;
+}
+
 Entity SceneManager::SpawnObject(SpawnObjectDesc&& desc)
 {
     Entity entity = m_registry.CreateEntity();
@@ -2151,6 +2199,23 @@ bool SceneManager::RemoveObject(Entity entity)
     if (!isSceneObject)
         return false; // СЃСѓС‰РЅРѕСЃС‚СЊ РЅРµ СЃСѓС‰РµСЃС‚РІСѓРµС‚
 
+    // Editor deletion owns the instance. Pickup removes this component first
+    // because the same ID has already moved into the player's hands.
+    if (const auto* pickup = m_registry.GetComponent<ItemPickupComponent>(entity))
+    {
+        auto& items = m_registry.Context<ItemRegistry>();
+        if (const auto* item = items.Get(pickup->itemID))
+        {
+            auto& bags = m_registry.Context<ContainerRegistry>();
+            if (auto* bag = bags.Get(item->containerID))
+            {
+                if (bag->Used() != 0) return false;
+                bags.Destroy(item->containerID);
+            }
+            items.Destroy(pickup->itemID);
+        }
+    }
+
     // Constraints must leave Bullet before either endpoint body is destroyed.
     // Connections may be owned by a different entity, so handle both systems.
     SubmarineJointSystem::RemoveJointsForEntity(m_registry, entity);
@@ -2203,6 +2268,7 @@ void SceneManager::Clear()
     // РќРµРґРµР»СЏ 3: РѕС‡РёС‰Р°РµРј ECS СЂРµРµСЃС‚СЂ С‡РµСЂРµР· РїРµСЂРµСЃРѕР·РґР°РЅРёРµ
     // (РїРѕР»РЅС‹Р№ СЃР±СЂРѕСЃ вЂ” РІСЃРµ Entity Рё РІСЃРµ РєРѕРјРїРѕРЅРµРЅС‚С‹)
     m_registry = ECSRegistry{};
+    EquipmentPackages::Merge(m_registry.Context<EquipmentRegistry>(), EquipmentPackages::Discover("assets/equipment"));
     m_sprites.clear();
     m_importedShipModels.clear();
     for (auto& [name, model] : m_modelCache)
@@ -2280,11 +2346,22 @@ void SceneManager::UpdateAll(float deltaTime, Entity player,
         }
     }
 
-    AnimationSystem::Update(m_registry, deltaTime,
-        studioPreviewEntity, studioPreviewDeltaTime);
-    WeaponIKSystem::Update(m_registry);
-    PlayerPunchSystem::ApplyIK(m_registry, previewCamera, previewWorld);
-    FirstPersonViewSystem::UpdateBoneAttachments(m_registry);
+    AnimationProfile::Measure(AnimationProfile::animationWallNs, [&] {
+        AnimationSystem::Update(m_registry, deltaTime,
+            studioPreviewEntity, studioPreviewDeltaTime);
+    });
+    AnimationProfile::Measure(AnimationProfile::weaponIkWallNs, [&] {
+        WeaponIKSystem::Update(m_registry);
+    });
+    AnimationProfile::Measure(AnimationProfile::punchIkWallNs, [&] {
+        PlayerPunchSystem::ApplyIK(m_registry, previewCamera, previewWorld);
+    });
+    AnimationProfile::Measure(AnimationProfile::attachmentWallNs, [&] {
+        // Resolve FP framing against this frame's final hand matrices.
+        if (player != INVALID_ENTITY && previewCamera)
+            FirstPersonViewSystem::UpdateCameraAnchors(m_registry, previewCamera, player);
+        FirstPersonViewSystem::UpdateBoneAttachments(m_registry);
+    });
 
 	RoomSystem::Update(
         m_registry,
@@ -2490,14 +2567,15 @@ int SceneManager::RenderAllECS(
     // -- РџСЂРѕС…РѕРґ 1: С‚РѕР»СЊРєРѕ РЅРµРїСЂРѕР·СЂР°С‡РЅС‹Рµ РѕР±СЉРµРєС‚С‹ (Р·Р°РїРёСЃСЊ РІ z-buffer) ------------
     for (auto& [entity, mesh] : meshPool)
     {
-        if (!m_registry.HasComponent<ActiveComponent>(entity)) continue;
-        if (!ShouldRenderInWorldPass(entity)) continue;
-        if (!RenderCandidateSystem::IsCandidate(entity, viewMatrix, projectionMatrix)) continue;
+        const auto* ragdoll = m_registry.GetComponent<RagdollComponent>(entity);
+        if (!ragdoll && !m_registry.HasComponent<ActiveComponent>(entity)) continue;
+        if (!ragdoll && !ShouldRenderInWorldPass(entity)) continue;
+        if (!ragdoll && !RenderCandidateSystem::IsCandidate(entity, viewMatrix, projectionMatrix)) continue;
         auto* light = m_registry.GetComponent<LightComponent>(entity);
         if (light && light->isEditorGizmo) continue;
         auto* transform = m_registry.GetComponent<TransformComponent>(entity);
         if (!transform || !mesh.model) continue;
-        if (!isVisibleByRoom(entity)) continue;
+        if (!ragdoll && !isVisibleByRoom(entity)) continue;
         auto* mat = mesh.material ? mesh.material : defaultMaterial;
         if (!mat) continue;
 
@@ -2516,7 +2594,8 @@ int SceneManager::RenderAllECS(
         XMFLOAT3 localMin;
         XMFLOAT3 localMax;
         mesh.model->GetBoundingBox(&localMin, &localMax);
-        if (!frustum.IsVisible(world, localMin, localMax)) continue;
+        if (ragdoll ? !frustum.IsVisible(XMMatrixIdentity(), ragdoll->doll->boundsMin,
+                ragdoll->doll->boundsMax, 0.25f) : !frustum.IsVisible(world, localMin, localMax)) continue;
 
         auto* animComp = m_registry.GetComponent<AnimationComponent>(entity);
         PreparePbrDrawState(context, mat, entity, world);
@@ -2524,7 +2603,7 @@ int SceneManager::RenderAllECS(
         bool renderedAsync = false;
         // The async asset path currently uploads only point-light data. Keep
         // spot-lit geometry on the full renderer so the cone is not lost.
-        if (!hasActiveSpotLight && mesh.useAsyncMesh &&
+        if (!ragdoll && !hasActiveSpotLight && !mesh.model->HasGarments() && mesh.useAsyncMesh &&
             m_assetLoadSystem && !mesh.asyncModelPath.empty())
         {
             renderedAsync = m_assetLoadSystem->RenderMeshAsset(
@@ -2541,7 +2620,8 @@ int SceneManager::RenderAllECS(
                 mat, lightColors, lightPositions, fog,
                 entity == selectedEntity, cameraPos, deltaTime, animComp,
                 lightDirectionsAndOuterCos, lightInnerCosAndFlags,
-                light && !light->enabled ? 0.0f : 1.0f);
+                light && !light->enabled ? 0.0f : 1.0f,
+                EquipmentVisualSystem::Prepare(m_registry, entity, *mesh.model));
             renderedCount++;
         }
     }
@@ -2551,14 +2631,15 @@ int SceneManager::RenderAllECS(
     // Рё РЅРµ СЃРєСЂС‹РІР°Р»Рѕ РѕР±СЉРµРєС‚С‹ Р·Р° РЅРёРј
     for (auto& [entity, mesh] : meshPool)
     {
-        if (!m_registry.HasComponent<ActiveComponent>(entity)) continue;
-        if (!ShouldRenderInWorldPass(entity)) continue;
-        if (!RenderCandidateSystem::IsCandidate(entity, viewMatrix, projectionMatrix)) continue;
+        const auto* ragdoll = m_registry.GetComponent<RagdollComponent>(entity);
+        if (!ragdoll && !m_registry.HasComponent<ActiveComponent>(entity)) continue;
+        if (!ragdoll && !ShouldRenderInWorldPass(entity)) continue;
+        if (!ragdoll && !RenderCandidateSystem::IsCandidate(entity, viewMatrix, projectionMatrix)) continue;
         auto* light = m_registry.GetComponent<LightComponent>(entity);
         if (light && light->isEditorGizmo) continue;
         auto* transform = m_registry.GetComponent<TransformComponent>(entity);
         if (!transform || !mesh.model) continue;
-        if (!isVisibleByRoom(entity)) continue;
+        if (!ragdoll && !isVisibleByRoom(entity)) continue;
         auto* mat = mesh.material ? mesh.material : defaultMaterial;
         if (!mat) continue;
 
@@ -2577,12 +2658,13 @@ int SceneManager::RenderAllECS(
         XMFLOAT3 localMin;
         XMFLOAT3 localMax;
         mesh.model->GetBoundingBox(&localMin, &localMax);
-        if (!frustum.IsVisible(world, localMin, localMax)) continue;
+        if (ragdoll ? !frustum.IsVisible(XMMatrixIdentity(), ragdoll->doll->boundsMin,
+                ragdoll->doll->boundsMax, 0.25f) : !frustum.IsVisible(world, localMin, localMax)) continue;
         PreparePbrDrawState(context, mat, entity, world);
         auto* animComp = m_registry.GetComponent<AnimationComponent>(entity);
 
         bool renderedAsync = false;
-        if (!hasActiveSpotLight && mesh.useAsyncMesh && m_assetLoadSystem && !mesh.asyncModelPath.empty())
+        if (!ragdoll && !hasActiveSpotLight && !mesh.model->HasGarments() && mesh.useAsyncMesh && m_assetLoadSystem && !mesh.asyncModelPath.empty())
         {
             renderedAsync = m_assetLoadSystem->RenderMeshAsset(
                 context, mesh.asyncModelPath, world, viewMatrix, projectionMatrix,
@@ -2598,7 +2680,8 @@ int SceneManager::RenderAllECS(
                 mat, lightColors, lightPositions, fog,
                 entity == selectedEntity, cameraPos, deltaTime, animComp,
                 lightDirectionsAndOuterCos, lightInnerCosAndFlags,
-                light && !light->enabled ? 0.0f : 1.0f);
+                light && !light->enabled ? 0.0f : 1.0f,
+                EquipmentVisualSystem::Prepare(m_registry, entity, *mesh.model));
             renderedCount++;
         }
     }
@@ -2665,7 +2748,7 @@ int SceneManager::RenderFirstPersonECS(
             continue;
 
         auto* viewModel = m_registry.GetComponent<FirstPersonViewComponent>(entity);
-        if (!viewModel || viewModel->owner != localPlayer)
+        if (!viewModel || viewModel->owner != localPlayer || m_registry.HasComponent<FallenCharacter>(localPlayer))
             continue;
 
         auto* transform = m_registry.GetComponent<TransformComponent>(entity);
@@ -2694,7 +2777,7 @@ int SceneManager::RenderFirstPersonECS(
             deltaTime,
             animation,
             lightDirectionsAndOuterCos,
-            lightInnerCosAndFlags);
+            lightInnerCosAndFlags, 1.f, EquipmentVisualSystem::Prepare(m_registry, entity, *mesh.model));
         ++renderedCount;
     }
 
@@ -2762,12 +2845,13 @@ void SceneManager::RenderAllECSExcluding(
         if (m_registry.HasComponent<FirstPersonViewComponent>(entity)) continue;
 
         // РџСЂРѕРїСѓСЃРєР°РµРј РЅРµР°РєС‚РёРІРЅС‹Рµ
-        if (!m_registry.HasComponent<ActiveComponent>(entity)) continue;
-        if (!RenderCandidateSystem::IsCandidate(entity, viewMatrix, projectionMatrix)) continue;
+        const auto* ragdoll = m_registry.GetComponent<RagdollComponent>(entity);
+        if (!ragdoll && !m_registry.HasComponent<ActiveComponent>(entity)) continue;
+        if (!ragdoll && !RenderCandidateSystem::IsCandidate(entity, viewMatrix, projectionMatrix)) continue;
 
         auto* transform = m_registry.GetComponent<TransformComponent>(entity);
         if (!transform || !mesh.model) continue;
-        if (!isVisibleByRoom(entity)) continue;
+        if (!ragdoll && !isVisibleByRoom(entity)) continue;
 
         auto* mat = mesh.material ? mesh.material : defaultMaterial;
         if (!mat) continue;
@@ -2790,12 +2874,13 @@ void SceneManager::RenderAllECSExcluding(
         XMFLOAT3 localMin;
         XMFLOAT3 localMax;
         mesh.model->GetBoundingBox(&localMin, &localMax);
-        if (!frustum.IsVisible(world, localMin, localMax)) continue;
+        if (ragdoll ? !frustum.IsVisible(XMMatrixIdentity(), ragdoll->doll->boundsMin,
+                ragdoll->doll->boundsMax, 0.25f) : !frustum.IsVisible(world, localMin, localMax)) continue;
         PreparePbrDrawState(context, mat, entity, world);
         auto* animComp = m_registry.GetComponent<AnimationComponent>(entity);
 
         bool renderedAsync = false;
-        if (!hasActiveSpotLight && mesh.useAsyncMesh && m_assetLoadSystem && !mesh.asyncModelPath.empty())
+        if (!ragdoll && !hasActiveSpotLight && !mesh.model->HasGarments() && mesh.useAsyncMesh && m_assetLoadSystem && !mesh.asyncModelPath.empty())
         {
             renderedAsync = m_assetLoadSystem->RenderMeshAsset(
                 context, mesh.asyncModelPath, world, viewMatrix, projectionMatrix,
@@ -2812,7 +2897,7 @@ void SceneManager::RenderAllECSExcluding(
                 {
                     auto* light = m_registry.GetComponent<LightComponent>(entity);
                     return light && !light->enabled ? 0.0f : 1.0f;
-                }());
+                }(), EquipmentVisualSystem::Prepare(m_registry, entity, *mesh.model));
         }
     }
 }
@@ -3297,6 +3382,8 @@ bool SceneManager::ImportBlenderWeaponSockets(
         candidate.rightHandBone = matched->at("right_hand_bone").get<std::string>();
         if (candidate.rightHandBone.empty())
             throw std::runtime_error("Blender socket parent bone is empty.");
+        // The Blender matrix already includes the pivot translation.
+        candidate.worldGrip.pivot = {};
         candidate.worldGrip.position = readVec3("world_position");
         candidate.worldGrip.rotation = readVec3("world_rotation");
         candidate.worldGrip.scale = readVec3("world_scale");
@@ -3328,8 +3415,10 @@ bool SceneManager::SaveScene(const std::string& filename)
 {
     json scene;
     scene["scene_name"] = "MyLevel";
+    scene["item_catalog"] = InventoryJson::WriteCatalog(m_registry.Context<EquipmentRegistry>());
     scene["version"] = 2;
     scene["objects"] = json::array();
+    scene["world"]["shadows_enabled"] = m_worldSettings.shadowsEnabled;
 
     int id = 0;
     std::unordered_set<Entity> savedEntities;
@@ -3337,7 +3426,7 @@ bool SceneManager::SaveScene(const std::string& filename)
     {
         if (!m_registry.IsAlive(entity))
             return;
-        if (m_registry.HasComponent<NpcWeaponVisualComponent>(entity))
+        if (m_registry.HasComponent<HeldPropVisual>(entity) || m_registry.HasComponent<NpcWeaponVisualComponent>(entity))
             return; // Визуал восстановится из экипировки, без дубликатов после загрузки.
         if (m_registry.HasComponent<ShipPartComponent>(entity))
             return;
@@ -3487,6 +3576,9 @@ json SceneManager::SerializeObject(Entity entity, int id)
     json objJson;
     objJson["id"] = id;
     objJson["entity_id"] = static_cast<uint32_t>(entity); // < СЃРѕС…СЂР°РЅСЏРµРј РѕСЂРёРіРёРЅР°Р»СЊРЅС‹Р№ Entity ID
+    if (const auto* item = m_registry.GetComponent<ItemPickupComponent>(entity))
+        objJson["item_pickup"] = InventoryJson::WritePickup(item->itemID,
+            m_registry.Context<ItemRegistry>(), m_registry.Context<ContainerRegistry>());
     objJson["active"] = m_registry.HasComponent<ActiveComponent>(entity);
     objJson["invulnerable"] =
         m_registry.HasComponent<InvulnerableComponent>(entity);
@@ -3584,12 +3676,9 @@ json SceneManager::SerializeObject(Entity entity, int id)
 
     if (auto* inventory = m_registry.GetComponent<InventoryComponent>(entity))
     {
-        objJson["has_inventory"] = true;
-        objJson["inventory_active_slot"] = inventory->activeSlot;
-        objJson["inventory_slots"] = json::array();
-        for (const InventorySlot& slot : inventory->slots)
-            objJson["inventory_slots"].push_back(
-                static_cast<std::uint32_t>(slot.item));
+        InventoryJson::Write(objJson, *inventory, m_registry.Context<ContainerRegistry>(),
+            m_registry.Context<ItemRegistry>(), m_registry.GetComponent<HandsComponent>(entity),
+            m_registry.GetComponent<EquipmentComponent>(entity));
     }
 
     if (auto* pickup = m_registry.GetComponent<WeaponPickupComponent>(entity))
@@ -3612,6 +3701,7 @@ json SceneManager::SerializeObject(Entity entity, int id)
         objJson["crew_role"] = static_cast<int>(crew->role);
         objJson["crew_on_duty"] = crew->onDuty;
         objJson["crew_repair_skill"] = crew->repairSkill;
+        objJson["crew_medical_skill"] = crew->medicalSkill;
     }
 
     if (auto* shipRoot = m_registry.GetComponent<ShipRootComponent>(entity))
@@ -3850,6 +3940,7 @@ json SceneManager::SerializeObject(Entity entity, int id)
             m_registry.GetComponent<CharacterVitalsComponent>(entity))
         {
             objJson["player_health"] = vitals->health;
+            objJson["player_bleeding_rate"] = vitals->bleedingRate;
             objJson["body_damage"] = WriteBodyDamage(*vitals);
             objJson["body_layout"] = WriteBodyLayout(vitals->body);
             objJson["player_stamina"] = vitals->stamina;
@@ -4003,6 +4094,7 @@ json SceneManager::SerializeObject(Entity entity, int id)
             m_registry.GetComponent<CharacterVitalsComponent>(entity))
         {
             objJson["npc_health"] = vitals->health;
+            objJson["npc_bleeding_rate"] = vitals->bleedingRate;
             objJson["body_damage"] = WriteBodyDamage(*vitals);
             objJson["body_layout"] = WriteBodyLayout(vitals->body);
             objJson["npc_max_health"] = vitals->maxHealth;
@@ -4410,18 +4502,54 @@ bool SceneManager::LoadScene(const std::string& filename,
     ID3D11Device* device, ID3D11DeviceContext* deviceContext)
 {
     std::ifstream file(filename);
+    // Старые команды и сохранённые ссылки могли указывать только имя файла.
+    // После переноса карт в levels такой путь всё ещё открывает ту же сцену.
+    if (!file.is_open())
+    {
+        const std::filesystem::path requested(filename);
+        if (requested.is_relative() && !requested.has_parent_path())
+        {
+            file.clear();
+            file.open(std::filesystem::path("levels") / requested);
+        }
+    }
     if (!file.is_open()) return false;
 
     json scene;
     file >> scene;
 
+    EquipmentRegistry catalog;
+    if (scene.contains("item_catalog") && !InventoryJson::ReadCatalog(scene.at("item_catalog"), catalog))
+        return false;
     Clear();
+    // Clear populated the new scene with installed packages. Keep saved IDs,
+    // but give older saves a pickup mesh when their world path was blank.
+    const auto& installed = m_registry.Context<EquipmentRegistry>();
+    EquipmentRegistry restored;
+    std::set<std::string> existing;
+    for (uint32_t id=0; id<catalog.Count(); ++id)
+    {
+        auto def = *catalog.Get(id);
+        existing.insert(def.meshName);
+        if (def.modelPath.empty())
+            for (uint32_t j=0; j<installed.Count(); ++j)
+                if (installed.Get(j)->meshName == def.meshName)
+                    def.modelPath = installed.Get(j)->modelPath;
+        restored.Register(std::move(def));
+    }
+    for (uint32_t id=0; id<installed.Count(); ++id)
+        if (!existing.contains(installed.Get(id)->meshName))
+            restored.Register(*installed.Get(id));
+    catalog = std::move(restored);
+    m_registry.Context<EquipmentRegistry>() = std::move(catalog);
     std::unordered_map<uint32_t, Entity> remap;
     std::unordered_set<Entity> restoredEntities;
 
     if (scene.contains("world"))
     {
         const auto& world = scene["world"];
+        m_worldSettings.shadowsEnabled = world.value(
+            "shadows_enabled", m_worldSettings.shadowsEnabled);
         m_worldSettings.fogEnabled = world.value("fog_enabled", m_worldSettings.fogEnabled);
         if (world.contains("fog_color"))
         {
@@ -4559,7 +4687,8 @@ bool SceneManager::LoadScene(const std::string& filename,
     // Temporary GUN <-> CAPTAIN staircase portal is idempotent: if it was
     // already saved (or replaced by a real door), this call creates nothing.
     ConnectDefaultShipRooms();
-    m_combatArenaLoaded = fs::path(filename).filename() == CombatArenaFilename;
+    m_combatArenaLoaded = fs::path(filename).filename() ==
+        fs::path(CombatArenaFilename).filename();
     return true;
 }
 
@@ -4875,22 +5004,26 @@ Entity SceneManager::DeserializeObject(const json& j, ID3D11Device* device,
         m_registry.AddComponent<TriggerActionComponent>(e, action);
     }
 
+    if (j.contains("item_pickup") && j.at("item_pickup").is_object())
+    {
+        const auto& data = j.at("item_pickup");
+        const auto id = data.value("definition", INVALID_EQUIPMENT_ID);
+        if (m_registry.Context<EquipmentRegistry>().Get(id))
+        {
+            const auto item = InventoryJson::ReadPickup(data, m_registry.Context<ItemRegistry>(),
+                m_registry.Context<ContainerRegistry>());
+            if (item != INVALID_ITEM_ID)
+                m_registry.AddComponent<ItemPickupComponent>(e, ItemPickupComponent{item});
+        }
+    }
     if (j.value("has_inventory", false))
     {
-        InventoryComponent inventory;
-        inventory.activeSlot = (std::min)(
-            j.value("inventory_active_slot", inventory.activeSlot),
-            InventoryComponent::SlotCount - 1);
-        if (j.contains("inventory_slots") && j["inventory_slots"].is_array())
-        {
-            const std::size_t count = (std::min)(
-                inventory.slots.size(), j["inventory_slots"].size());
-            for (std::size_t slot = 0; slot < count; ++slot)
-            {
-                inventory.slots[slot].item = static_cast<Entity>(
-                    j["inventory_slots"][slot].get<std::uint32_t>());
-            }
-        }
+        HandsComponent hands;
+        EquipmentComponent equipment;
+        auto inventory = InventoryJson::Read(j, m_registry.Context<ContainerRegistry>(),
+            m_registry.Context<ItemRegistry>(), &hands, &equipment);
+        m_registry.AddComponent<EquipmentComponent>(e, equipment);
+        if (j.contains("inventory_hands")) m_registry.AddComponent<HandsComponent>(e, hands);
         m_registry.AddComponent<InventoryComponent>(e, inventory);
     }
 
@@ -4921,6 +5054,8 @@ Entity SceneManager::DeserializeObject(const json& j, ID3D11Device* device,
         crew.onDuty = j.value("crew_on_duty", crew.onDuty);
         crew.repairSkill = std::clamp(
             j.value("crew_repair_skill", crew.repairSkill), 0.25f, 2.0f);
+        crew.medicalSkill = std::clamp(
+            j.value("crew_medical_skill", crew.medicalSkill), 0.25f, 2.0f);
         m_registry.AddComponent<CrewMemberComponent>(e, crew);
     }
 
@@ -5421,6 +5556,7 @@ Entity SceneManager::DeserializeObject(const json& j, ID3D11Device* device,
         vitals.maxStamina = j.value("player_max_stamina", j.value("Max_Stamina", vitals.maxStamina));
         vitals.maxOxygen = j.value("player_max_oxygen", j.value("Max_Oxygen", vitals.maxOxygen));
         vitals.health = j.value("player_health", j.value("Current_Health", vitals.health));
+        vitals.bleedingRate = j.value("player_bleeding_rate", vitals.bleedingRate);
         ReadBodyDamage(j, vitals);
         vitals.stamina = j.value("player_stamina", j.value("Current_Stamina", vitals.stamina));
         vitals.oxygen = j.value("player_oxygen", j.value("Current_Oxygen", vitals.oxygen));
@@ -5632,6 +5768,7 @@ Entity SceneManager::DeserializeObject(const json& j, ID3D11Device* device,
         CharacterVitalsComponent vitals;
         vitals.maxHealth = j.value("npc_max_health", vitals.maxHealth);
         vitals.health = j.value("npc_health", vitals.health);
+        vitals.bleedingRate = j.value("npc_bleeding_rate", vitals.bleedingRate);
         ReadBodyDamage(j, vitals);
         vitals.maxOxygen = j.value("npc_max_oxygen", vitals.maxOxygen);
         vitals.oxygen = j.value("npc_oxygen", vitals.oxygen);
@@ -5949,6 +6086,7 @@ void SceneManager::SetObjectShader(Entity entity, ShaderBaseClass* shader, ID3D1
         if (m_defaultMaterial)
         {
             newMat->SetMainTexture(m_defaultMaterial->GetMainTexture());
+            newMat->fallbackTextures = true;
             // Р•СЃР»Рё РµСЃС‚СЊ РґСЂСѓРіРёРµ СЃР»РѕС‚С‹ вЂ” СЃРєРѕРїРёСЂСѓР№ РёС… С‚РѕР¶Рµ:
             // newMat->SetTexture(1, m_defaultMaterial->GetTexture(1));
         }
@@ -5967,6 +6105,7 @@ void SceneManager::SetObjectShader(Entity entity, ShaderBaseClass* shader, ID3D1
             if (!mesh->material->GetMainTexture() && m_defaultMaterial && m_defaultMaterial->GetMainTexture())
             {
                 mesh->material->SetMainTexture(m_defaultMaterial->GetMainTexture());
+                mesh->material->fallbackTextures = true;
             }
         }
     }
@@ -6359,15 +6498,25 @@ void SceneManager::RemapEntityReferences(
             owner.owner = remapEntity(owner.owner);
     }
 
+    for (auto& [entity, pickup] : m_registry.GetComponents<ItemPickupComponent>())
+    {
+        if (!restoredEntities.contains(entity)) continue;
+        const auto* item = m_registry.Context<ItemRegistry>().Get(pickup.itemID);
+        auto* bag = item ? m_registry.Context<ContainerRegistry>().Get(item->containerID) : nullptr;
+        if (!bag) continue;
+        for (auto& cell : bag->cells)
+            if (cell.Weapon() != INVALID_ENTITY)
+                cell.value = remapEntityOrInvalid(cell.Weapon());
+    }
+
     auto& inventoryPool = m_registry.GetComponents<InventoryComponent>();
     for (auto& [entity, inventory] : inventoryPool)
     {
         if (!restoredEntities.contains(entity)) continue;
-        for (InventorySlot& slot : inventory.slots)
-        {
-            if (slot.item != INVALID_ENTITY)
-                slot.item = remapEntityOrInvalid(slot.item);
-        }
+        InventoryJson::RemapWeapons(inventory, m_registry.Context<ContainerRegistry>(),
+            m_registry.Context<ItemRegistry>(), remapEntityOrInvalid, m_registry.GetComponent<HandsComponent>(entity),
+            m_registry.GetComponent<EquipmentComponent>(entity));
+        InventorySystem::EnsureInventory(m_registry, entity);
     }
 
     auto& triggerPool = m_registry.GetComponents<TriggerZoneComponent>();

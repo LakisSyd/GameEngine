@@ -23,7 +23,7 @@ function Check([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw "$Message. Reports: $OutputDirectory" }
 }
 $template = Join-Path $OutputDirectory 'template.json'
-& (Join-Path $project 'scripts/build_npc_cover_fixture.ps1') -Scene (Join-Path $project 'CombatTrainingGround.json') -Output $template
+& (Join-Path $project 'scripts/build_npc_cover_fixture.ps1') -Scene (Join-Path $project 'levels/CombatTrainingGround.json') -Output $template
 $cases = foreach ($id in @('pair_left', 'pair_right', 'solo_left', 'solo_right',
         'recent', 'recent_other', 'expired', 'unknown')) {
     $scene = Get-Content -LiteralPath $template -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -157,7 +157,7 @@ if ($IncludeBattles) {
         foreach ($layout in @('open','occluded')) {
             $knowledge = if ($layout -eq 'open') { 'unaware' } else { 'contact' }
             $id = if ($tick -eq 900) { "pair_$layout" } else { "pair_${layout}_$tick" }
-            [ordered]@{id=$id;scene='CombatTrainingGround.json';iridian=2;sirius=2;
+            [ordered]@{id=$id;scene='levels/CombatTrainingGround.json';iridian=2;sirius=2;
                 ticks=$tick;hz=60;layout=$layout;knowledge=$knowledge;profile='squad'}
         }
     }

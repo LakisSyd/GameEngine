@@ -63,9 +63,9 @@
 #include "Gameplay/Repair/RepairSystem.h"
 #include <Gameplay/Effects/ParticleSystem.h>
 #include "DoorSystem.h"
-#include "Gameplay/AI/CrewTaskCoordinator.h"
-#include "../../NpcUtilitySystem.h"
-#include "../../NpcCombatSystem.h"
+#include "Gameplay/AI/Crew/CrewTaskCoordinator.h"
+#include "Gameplay/AI/Decisions/NpcUtilitySystem.h"
+#include "Gameplay/AI/Combat/NpcCombatSystem.h"
 #include "../../GameTimer.h"
 #include "../../WorldEventLog.h"
 #include "NpcBattleOptions.h"
@@ -161,7 +161,7 @@ private:
     void UpdateNpcWeaponVisuals();
     bool PrepareBattleQa();
     bool LoadBattleQaScript(const std::vector<Entity>& iridian,
-        const std::vector<Entity>& sirius);
+        const std::vector<Entity>& sirius, const std::vector<Entity>& player);
     void ApplyBattleQaScript(unsigned int tick);
     float BeginBattleQaTick();
     bool FinishBattleQaTick();
@@ -169,7 +169,7 @@ private:
         const DirectX::XMFLOAT3& position);
     struct BattleScriptAction
     {
-        enum class Type { Move, Reload, Hold, Resume, Magazine, Damage, WalkTo }
+        enum class Type { Move, Reload, Hold, Resume, Magazine, Damage, WalkTo, Fire }
             type = Type::Move;
         unsigned int tick = 0;
         Entity entity = INVALID_ENTITY;
@@ -189,6 +189,55 @@ private:
     std::chrono::steady_clock::time_point m_battleTickStart{};
     double m_battleStepTotalMs = 0.0;
     double m_battleStepPeakMs = 0.0;
+    double m_battleSteadyStepPeakMs = 0.0;
+    unsigned int m_battleSteadyStepPeakFrame = 0;
+    double m_battleBeforePhysicsMs = 0.0;
+    double m_battlePhysicsMs = 0.0;
+    double m_battleSceneMs = 0.0;
+    double m_battleAfterSceneMs = 0.0;
+    struct BattleFrameTiming
+    {
+        unsigned int frame = 0;
+        double stepMs = 0.0;
+        double beforePhysicsMs = 0.0;
+        double physicsMs = 0.0;
+        double sceneMs = 0.0;
+        double afterSceneMs = 0.0;
+        double assetJobsMs = 0.0;
+        double npcLogicMs = 0.0;
+        double controllerMs = 0.0;
+        double animationControllerMs = 0.0;
+        double npcUtilityMs = 0.0;
+        double npcCrewMs = 0.0;
+        double npcPerceptionMs = 0.0;
+        double npcSquadMs = 0.0;
+        double npcCoverMs = 0.0;
+        double npcStateMs = 0.0;
+        double stateSpawnMs = 0.0;
+        double stateRoomMs = 0.0;
+        double stateUpdateNpcMs = 0.0;
+        double navBuildMs = 0.0;
+        double navFingerprintMs = 0.0;
+        double animationMs = 0.0;
+        double npcPoseMs = 0.0;
+        double weaponIkMs = 0.0;
+    };
+    BattleFrameTiming m_battleCurrentTiming{};
+    std::vector<BattleFrameTiming> m_battleSlowFrames;
+    std::uint64_t m_battleLastAnimationNs = 0;
+    std::uint64_t m_battleLastNpcPoseNs = 0;
+    std::uint64_t m_battleLastWeaponIkNs = 0;
+    std::uint64_t m_battleLastNpcUtilityNs = 0;
+    std::uint64_t m_battleLastNpcCrewNs = 0;
+    std::uint64_t m_battleLastNpcPerceptionNs = 0;
+    std::uint64_t m_battleLastNpcSquadNs = 0;
+    std::uint64_t m_battleLastNpcCoverNs = 0;
+    std::uint64_t m_battleLastNpcStateNs = 0;
+    std::uint64_t m_battleLastStateSpawnNs = 0;
+    std::uint64_t m_battleLastStateRoomNs = 0;
+    std::uint64_t m_battleLastStateUpdateNpcNs = 0;
+    std::uint64_t m_battleLastNavBuildNs = 0;
+    std::uint64_t m_battleLastNavFingerprintNs = 0;
     std::uint64_t m_battleCpuBegin100ns = 0;
     std::unordered_set<Entity> m_loadedWeaponProfiles;
     struct WeaponViewSnapshot
@@ -321,6 +370,8 @@ private:
     void CaptureWeaponQAFrame();
     bool m_wasF1Down = false;
     bool m_wasF2Down = false;
+    bool m_inventoryKeyDown = false;
+    bool m_inventoryReleasePending = false;
     bool m_wasF6Down = false;
     bool m_wasDamageTestDown = false;
     // In normal player mode F2 switches between camera and ImGui. Observer

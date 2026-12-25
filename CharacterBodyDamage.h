@@ -134,6 +134,35 @@ struct CharacterBodyDamage
             ? (std::max)(0.0f, damage[Index(part)]) : 0.0f;
     }
 
+    // Медицинское лечение снимает локальные травмы отдельно от общего HP.
+    // Каждый шаг работает с самой тяжёлой зоной; обычная перевязка этот метод
+    // не вызывает. Так сломанная нога не исчезает от одного восстановления HP.
+    void TreatWorstInjury(float amount, float maxHealth)
+    {
+        if (!std::isfinite(amount) || amount <= 0.0f)
+            return;
+        std::size_t worst = PartCount;
+        float worstSeverity = 0.0f;
+        for (std::size_t i = 0; i < PartCount; ++i)
+        {
+            const auto part = static_cast<CharacterBodyPart>(i + 1);
+            const float severity = Severity(part, maxHealth);
+            if (severity > worstSeverity)
+            {
+                worstSeverity = severity;
+                worst = i;
+            }
+        }
+        if (worst != PartCount)
+            damage[worst] = (std::max)(0.0f, damage[worst] - amount);
+    }
+
+    bool HasInjury() const
+    {
+        return std::any_of(damage.begin(), damage.end(),
+            [](float value) { return std::isfinite(value) && value > 0.0f; });
+    }
+
     float Severity(CharacterBodyPart part, float maxHealth) const
     {
         const float capacity = Capacity(part, maxHealth);

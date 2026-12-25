@@ -26,6 +26,7 @@
 #include "WeaponComponent.h"
 #include "Gameplay/Combat/WeaponSystem.h"
 #include "Animation/WeaponIKSystem.h"
+#include "Gameplay/Inventory/ItemGrip.h"
 #include "Animation/MeleeActionJson.h"
 #include "JointConnectionSystem.h"
 #include "SubmarineSystem.h"
@@ -36,13 +37,14 @@
 #include "Gameplay/Interaction/TriggerActionSystem.h"
 #include "Gameplay/Inventory/InventoryComponent.h"
 #include "Gameplay/Inventory/InventorySystem.h"
+#include "Gameplay/Inventory/ItemSpawn.h"
 #include "Gameplay/Inventory/WeaponPickupSystem.h"
-#include "Gameplay/AI/CrewTaskCoordinator.h"
-#include "../../NPCComponents.h"
-#include "../../NpcCommandSystem.h"
-#include "Gameplay/AI/NpcNavMeshSystem.h"
-#include "Gameplay/AI/NpcSimulationStudio.h"
-#include "Gameplay/AI/NpcCombatDebugCommandSystem.h"
+#include "Gameplay/AI/Crew/CrewTaskCoordinator.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
+#include "Gameplay/AI/Decisions/NpcCommandSystem.h"
+#include "Gameplay/AI/Navigation/NpcNavMeshSystem.h"
+#include "Gameplay/AI/Debug/NpcSimulationStudio.h"
+#include "Gameplay/AI/Debug/NpcCombatDebugCommandSystem.h"
 
 inline btQuaternion XMFloat4ToBtQuaternion(const DirectX::XMFLOAT4& q)
 {
@@ -703,12 +705,53 @@ static void SetAnimationBindingName(
     }
 }
 
+static void ReloadFoyeView(WeaponComponent& weapon, bool fp, std::string& status)
+{
+    auto fresh = weapon;
+    FoyeGrip::Profile source;
+    if (!FoyeGrip::Load(weapon.visualModelPath, source, &fresh)) {
+        status = "Missing or invalid weapon .grip.json. Current pose retained.";
+        return;
+    }
+    if (source.bone != weapon.rightHandBone) {
+        status = "Shared parent changed. Restart Play to rebuild attachments.";
+        return;
+    }
+    weapon.foyeGrip = true;
+    if (fp) {
+        weapon.firstPersonGrip = fresh.firstPersonGrip;
+        weapon.firstPersonLeftHandGrip = fresh.firstPersonLeftHandGrip;
+        weapon.firstPersonLeftHandRotation = fresh.firstPersonLeftHandRotation;
+        weapon.enableFirstPersonLeftHandIK = false;
+        weapon.separateFPGrip = fresh.separateFPGrip;
+    } else {
+        weapon.worldGrip = fresh.worldGrip;
+        weapon.leftHandGrip = fresh.leftHandGrip;
+        weapon.leftHandRotation = fresh.leftHandRotation;
+        weapon.enableLeftHandIK = false;
+        weapon.rifleIdleAnimation = fresh.rifleIdleAnimation;
+        weapon.muzzlePosition = fresh.muzzlePosition;
+    }
+    status = fp ? "FP grip reloaded." : "3P grip reloaded.";
+}
+
 static void DrawWeaponProfileControls(
     SceneManager& sceneManager, WeaponComponent& weapon,
     AnimationComponent* ownerAnimation, std::string& status,
     bool& visualReloadRequested)
 {
     namespace fs = std::filesystem;
+    if (weapon.foyeGrip) {
+        ImGui::SeparatorText("Foyeblend / automatically bound");
+        ImGui::TextWrapped("%s", fs::path(weapon.visualModelPath).replace_extension(".grip.json").string().c_str());
+        ImGui::Text("FP source: %s", weapon.separateFPGrip ? ".fp.grip.json" : "shared at load");
+        ImGui::TextWrapped("Save grip in Blender. Studio grip edits last for this session.");
+        if (ImGui::Button("Reload 3P only")) ReloadFoyeView(weapon,false,status);
+        ImGui::SameLine();
+        if (ImGui::Button("Reload FP only")) ReloadFoyeView(weapon,true,status);
+        ImGui::TextWrapped("%s",status.c_str());
+        return;
+    }
     ImGui::SeparatorText("Per-weapon preset");
     InputStringValue("Preset name##weapon_profile", weapon.gripProfileName);
     ImGui::SameLine();
@@ -926,6 +969,7 @@ static void DrawWeaponGripEditor(
     const AssimpModelClass* ownerModel = nullptr,
     bool* visualReloadRequested = nullptr)
 {
+    if (weapon.foyeGrip) return;
     if (!ImGui::CollapsingHeader(
         "Weapon Grip Editor##weapon_grip",
         ImGuiTreeNodeFlags_DefaultOpen))
@@ -1303,27 +1347,14 @@ static InventoryOperation StoreEditorWeaponInSlot(
     if (!registry.HasComponent<WeaponComponent>(weapon))
         return { InventoryStatus::ItemIsNotWeapon, weapon, destinationSlot };
 
-    const std::size_t existingSlot = inventory->FindItem(weapon);
-    if (existingSlot != InventoryComponent::InvalidSlot)
+    if (inventory->FindItem(weapon) != InventoryComponent::InvalidSlot)
+        return InventorySystem::SwapSlots(registry, owner, inventory->FindItem(weapon), destinationSlot);
+    if (inventory->Contains(registry.Context<ContainerRegistry>(), weapon))
     {
-        if (existingSlot != destinationSlot)
-        {
-            const InventoryOperation swapped = InventorySystem::SwapSlots(
-                registry, owner, existingSlot, destinationSlot);
-            if (!swapped)
-                return swapped;
-
-            const Entity displaced = inventory->slots[existingSlot].item;
-            SetEditorStoredWeaponState(registry, weapon);
-            if (displaced != INVALID_ENTITY)
-                SetEditorStoredWeaponState(registry, displaced);
-        }
-        else
-        {
-            SetEditorStoredWeaponState(registry, weapon);
-        }
-
-        return { InventoryStatus::Success, weapon, destinationSlot };
+        const auto result = InventorySystem::BindShortcut(
+            registry, owner, destinationSlot, inventory->Locate(registry.Context<ContainerRegistry>(), weapon));
+        if (result) SetEditorStoredWeaponState(registry, weapon);
+        return result;
     }
 
     if (const auto* ownership =
@@ -1341,39 +1372,9 @@ static InventoryOperation StoreEditorWeaponInSlot(
 
     const bool destinationWasActive =
         inventory->activeSlot == destinationSlot;
-    const Entity displaced = inventory->slots[destinationSlot].item;
-    InventoryOperation dropped{
-        InventoryStatus::EmptySlot,
-        INVALID_ENTITY,
-        destinationSlot
-    };
-    if (displaced != INVALID_ENTITY)
-        dropped = DropEditorInventorySlot(registry, owner, destinationSlot);
-
-    const InventoryOperation stored = InventorySystem::PickupWeapon(
-        registry,
-        owner,
-        weapon,
-        destinationSlot,
-        destinationWasActive);
-
-    if (!stored)
-    {
-        // Preserve the original slot if an unexpected validation failure
-        // occurs after its previous item was restored to the world.
-        if (dropped)
-        {
-            const InventoryOperation rollback = InventorySystem::PickupWeapon(
-                registry,
-                owner,
-                dropped.item,
-                destinationSlot,
-                destinationWasActive);
-            if (rollback)
-                SetEditorStoredWeaponState(registry, dropped.item);
-        }
-        return stored;
-    }
+    const auto stored = InventorySystem::PickupWeapon(
+        registry, owner, weapon, destinationSlot, destinationWasActive);
+    if (!stored) return stored;
 
     SetEditorStoredWeaponState(registry, weapon);
     return stored;
@@ -1903,6 +1904,138 @@ Entity EditorUI::CreateEditorTemplate(SceneManager& sceneManager, QuickCreateKin
     return entity;
 }
 
+void EditorUI::RenderItemSpawner(SceneManager& sceneManager)
+{
+    ImGui::SetNextWindowSize(ImVec2(460, 555), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Item Spawner", &m_showItemSpawner))
+    {
+        ImGui::End();
+        return;
+    }
+    auto& registry = sceneManager.GetECSRegistry();
+    auto& catalog = registry.Context<EquipmentRegistry>();
+    static uint32_t selected = 0;
+    static float condition = 1.f;
+    static std::string feedback;
+    static char name[96] = "T-Shirt", mesh[128] = "DX_Shirt", path[512]{};
+    static int slot = int(EquipmentSlot::Torso), capacity = 0;
+    static float weight = .2f, maxHealth = 100.f;
+    static const char* slots[] = {"Head", "Face", "Eyes", "Ears", "Torso", "Outerwear",
+        "Legs", "Hands", "Feet", "Armor", "Rig", "Backpack", "Belt"};
+    static_assert(IM_ARRAYSIZE(slots) == int(EquipmentSlot::PrimaryWeapon));
+    ImGui::TextDisabled("SCENE CATALOG   /   %u types", unsigned(catalog.Count()));
+    ImGui::TextWrapped("Save the scene to keep item types and placements. Use Rifle Pickup for weapons.");
+    if (ImGui::CollapsingHeader("New item type", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        ImGui::PushItemWidth(-132.f);
+        ImGui::InputText("Name", name, sizeof(name));
+        ImGui::Combo("Slot", &slot, slots, IM_ARRAYSIZE(slots));
+        ImGui::InputTextWithHint("Worn mesh", "Optional, e.g. DX_Shirt", mesh, sizeof(mesh));
+        ImGui::InputTextWithHint("World model", "Optional path, blank = small box", path, sizeof(path));
+        ImGui::DragFloat("Weight (kg)", &weight, .05f, 0.f, 500.f);
+        ImGui::DragFloat("Max durability", &maxHealth, 1.f, 1.f, 100000.f);
+        ImGui::SliderInt("Storage cells", &capacity, 0, int(InventoryComponent::MaxCells));
+        ImGui::PopItemWidth();
+        if (ImGui::Button("Add to catalog", ImVec2(-1, 0)))
+        {
+            EquipmentDefinition type;
+            type.name = name;
+            type.slot = static_cast<EquipmentSlot>(slot);
+            type.storageCapacity = static_cast<uint32_t>(capacity);
+            type.meshName = mesh;
+            type.modelPath = path;
+            type.weight = weight;
+            type.maxDurability = maxHealth;
+            bool exists = false;
+            for (uint32_t id = 0; id < catalog.Count(); ++id)
+                if (catalog.Get(id)->name == type.name) exists = true;
+            if (exists) feedback = "Name already used. Select the existing type below.";
+            else if (!name[0] || weight < 0.f || maxHealth <= 0.f || capacity < 0 ||
+                capacity > int(InventoryComponent::MaxCells)) feedback = "Check name, weight, durability and capacity.";
+            else
+            {
+                selected = catalog.Register(type);
+                feedback = "Added " + type.name + " to scene catalog.";
+                name[0] = mesh[0] = path[0] = 0;
+                capacity = 0;
+            }
+        }
+    }
+    ImGui::Separator();
+    if (selected >= catalog.Count()) selected = 0;
+    if (catalog.Count())
+    {
+        ImGui::SetNextItemWidth(-96.f);
+        if (ImGui::BeginCombo("Item type", catalog.Get(selected)->name.c_str()))
+        {
+            for (uint32_t id = 0; id < catalog.Count(); ++id)
+            {
+                ImGui::PushID(int(id));
+                if (ImGui::Selectable(catalog.Get(id)->name.c_str(), selected == id)) selected = id;
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        const auto& def = *catalog.Get(selected);
+        ImGui::TextDisabled("%s  /  %.2f kg  /  %u cells  /  %s",
+            int(def.slot) < IM_ARRAYSIZE(slots) ? slots[int(def.slot)] : "Weapon",
+            def.weight, def.storageCapacity, def.meshName.empty() ? "No worn mesh" : def.meshName.c_str());
+        ImGui::SliderFloat("Condition", &condition, 0.f, 1.f, "%.2f");
+        ItemSpawn::Request pickup{selected, condition};
+        if (ImGui::Button("Place in scene", ImVec2(-1, 0)))
+        {
+            const Entity entity = sceneManager.SpawnItemPickup(def, GetAuthoringPosition(sceneManager));
+            if (entity == INVALID_ENTITY) feedback = "Could not place item. Check the world model and physics.";
+            else
+            {
+                EquipmentInstance instance{};
+                instance.definitionID = selected;
+                instance.durability = condition;
+                auto& worldItem = *registry.GetComponent<ItemPickupComponent>(entity);
+                worldItem.itemID = registry.Context<ItemRegistry>().Create(instance);
+                if (worldItem.itemID == INVALID_ITEM_ID)
+                {
+                    sceneManager.RemoveObject(entity);
+                    feedback = "Cannot allocate item.";
+                }
+                else
+                {
+                    SetSelection(SelectedType::Object, static_cast<int>(entity));
+                    feedback = "Placed " + def.name + ". Move it with the transform gizmo.";
+                }
+            }
+        }
+        const auto owner = m_selectedEntity;
+        const bool valid = registry.HasComponent<InventoryComponent>(owner);
+        if (valid)
+        {
+            ImGui::TextWrapped("Target: %s", EditorEntityDebugLabel(registry, owner).c_str());
+            const auto* renderer = registry.GetComponent<MeshRendererComponent>(owner);
+            if (!def.meshName.empty() && (!renderer || !renderer->model ||
+                renderer->model->GetGarmentIndex(def.meshName) == UINT32_MAX))
+                ImGui::TextWrapped("Worn mesh missing on this model. Inventory still works.");
+        }
+        else ImGui::TextDisabled("Select an entity with Inventory to give items.");
+        ImGui::BeginDisabled(!valid);
+        auto give = [&](const char* label, ItemSpawn::Destination where)
+        {
+            if (ImGui::Button(label))
+                feedback = ItemSpawn::Give(registry, owner, pickup, where)
+                    ? "Added " + def.name : "Cannot place item. Check free space, slot and condition.";
+        };
+        ImGui::BeginDisabled(def.storageCapacity != 0 || def.slot == EquipmentSlot::Backpack);
+        give("To inventory", ItemSpawn::Destination::Cargo);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        give("To hands", ItemSpawn::Destination::Hands);
+        ImGui::SameLine();
+        give("Equip", ItemSpawn::Destination::Worn);
+        ImGui::EndDisabled();
+    }
+    if (!feedback.empty()) ImGui::TextWrapped("%s", feedback.c_str());
+    ImGui::End();
+}
+
 void EditorUI::RenderQuickCreateMenu(SceneManager& sceneManager)
 {
     ImGui::TextDisabled("Gameplay");
@@ -1918,6 +2051,7 @@ void EditorUI::RenderQuickCreateMenu(SceneManager& sceneManager)
         CreateEditorTemplate(sceneManager, QuickCreateKind::CoverPoint);
     if (ImGui::MenuItem("NPC Patrol Point"))
         CreateEditorTemplate(sceneManager, QuickCreateKind::PatrolPoint);
+    if (ImGui::MenuItem("Item Spawner...")) m_showItemSpawner = true;
     if (ImGui::MenuItem("Rifle Pickup"))
         CreateEditorTemplate(sceneManager, QuickCreateKind::RiflePickup);
 
@@ -2283,9 +2417,6 @@ void EditorUI::RenderMainMenu(SceneManager& sceneManager)
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.78f, 1.00f, 1.00f));
             if (ImGui::MenuItem("  Load Scene...", "Ctrl+O"))
             {
-                if (!m_lastSavePath.empty())
-                    strncpy_s(m_loadPathBuf, sizeof(m_loadPathBuf),
-                        m_lastSavePath.c_str(), _TRUNCATE);
                 m_openLoadDialog = true;
             }
             ImGui::PopStyleColor();
@@ -2356,8 +2487,16 @@ void EditorUI::RenderMainMenu(SceneManager& sceneManager)
 
     ImGui::PopStyleColor(5);
 
+    if (m_showItemSpawner) RenderItemSpawner(sceneManager);
     if (m_openSaveDialog) { ImGui::OpenPopup("##SaveDialog"); m_openSaveDialog = false; }
-    if (m_openLoadDialog) { ImGui::OpenPopup("##LoadDialog"); m_openLoadDialog = false; }
+    if (m_openLoadDialog)
+    {
+        // Сканируем каталог при открытии, а не парсим все JSON каждый кадр.
+        m_availableScenes = SceneCatalog::Discover("levels");
+        m_sceneSearch[0] = '\0';
+        ImGui::OpenPopup("##LoadDialog");
+        m_openLoadDialog = false;
+    }
 
     RenderSaveDialog();
     RenderLoadDialog();
@@ -2405,9 +2544,16 @@ void EditorUI::RenderSaveDialog()
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.08f, 0.45f, 0.18f, 1.0f));
         if (ImGui::Button("  Save  ", ImVec2(btnW, 0)))
         {
+            // Простое имя сохраняем в levels; абсолютный и явно заданный
+            // относительный путь оставляем пользователю без изменений.
+            std::filesystem::path destination(m_savePathBuf);
+            if (destination.has_filename() && !destination.has_parent_path())
+                destination = std::filesystem::path("levels") / destination;
+            if (!destination.has_extension())
+                destination.replace_extension(".json");
             m_saveRequest.pending = true;
-            m_saveRequest.path = m_savePathBuf;
-            m_lastSavePath = m_savePathBuf;
+            m_saveRequest.path = destination.generic_string();
+            m_lastSavePath = m_saveRequest.path;
             ImGui::CloseCurrentPopup();
         }
         ImGui::PopStyleColor(3);
@@ -2432,8 +2578,8 @@ void EditorUI::RenderSaveDialog()
 // -----------------------------------------------------------------------------
 void EditorUI::RenderLoadDialog()
 {
-    const ImVec2 dialogSz = ImVec2(std::floor(420.0f * ScaleX()),
-        std::floor(160.0f * ScaleY()));
+    const ImVec2 dialogSz = ImVec2(std::floor(520.0f * ScaleX()),
+        std::floor(400.0f * ScaleY()));
 
     ImGui::SetNextWindowSize(dialogSz, ImGuiCond_Always);
     ImGui::SetNextWindowPos(
@@ -2454,29 +2600,44 @@ void EditorUI::RenderLoadDialog()
         ImGui::Separator();
         ImGui::Spacing();
 
-        ImGui::TextColored(ImVec4(0.65f, 0.65f, 0.65f, 1.0f), "File path:");
+        ImGui::TextDisabled("levels/*.json");
+        ImGui::SameLine();
+        if (ImGui::Button("Refresh"))
+            m_availableScenes = SceneCatalog::Discover("levels");
+
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::InputText("##LoadPath", m_loadPathBuf, sizeof(m_loadPathBuf));
+        ImGui::InputTextWithHint("##SceneSearch", "Search by level name...",
+            m_sceneSearch, sizeof(m_sceneSearch));
+
+        ImGui::BeginChild("##AvailableLevels", ImVec2(0.0f,
+            std::floor(220.0f * ScaleY())), true);
+        int shown = 0;
+        for (const auto& entry : m_availableScenes)
+        {
+            if (!ContainsCaseInsensitive(entry.name.c_str(), m_sceneSearch))
+                continue;
+            ++shown;
+            const std::string label = entry.name + "##" + entry.path;
+            // Один клик по имени загружает карту. Путь сохраняется для Ctrl+S.
+            if (ImGui::Selectable(label.c_str()))
+            {
+                m_loadRequest.pending = true;
+                m_loadRequest.path = entry.path;
+                m_lastSavePath = entry.path;
+                ImGui::CloseCurrentPopup();
+                break;
+            }
+            ImGui::TextDisabled("%s", entry.path.c_str());
+        }
+        if (shown == 0)
+            ImGui::TextDisabled("No matching levels. Save a scene in levels/ or Refresh.");
+        ImGui::EndChild();
 
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
 
         const float btnW = std::floor(120.0f * ScaleX());
-
-        ImGui::PushStyleColor(ImGuiCol_Button, COL_ACCENT);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, COL_ACCENT_HOV);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.03f, 0.35f, 0.72f, 1.0f));
-        if (ImGui::Button("  Load  ", ImVec2(btnW, 0)))
-        {
-            m_loadRequest.pending = true;
-            m_loadRequest.path = m_loadPathBuf;
-            m_lastSavePath = m_loadPathBuf;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::PopStyleColor(3);
-
-        ImGui::SameLine(0, 8.0f);
 
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.22f, 0.22f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.32f, 0.32f, 1.0f));
@@ -2768,6 +2929,7 @@ static void RenderNpcPlayDebugWindow(SceneManager& sceneManager, Entity selected
         ImGui::TextColored(COL_RED, "Blocked: %s", brain->blockedReason.c_str());
 
     ImGui::ProgressBar(brain->repairScore, ImVec2(-1.0f, 0.0f), "Utility repair score");
+    ImGui::Text("Medical score: %.2f", brain->medicalScore);
     if (brain->state == NpcState::Repairing)
         ImGui::ProgressBar(brain->repairProgress, ImVec2(-1.0f, 0.0f), "Repair progress");
 
@@ -3037,6 +3199,14 @@ static void RenderNpcCombatLab(
                 ? L("suppressor", "подавляющий") : tactical->role == NpcSquadRole::Flanker
                 ? L("flanker", "флангер") : L("unassigned", "нет");
             ImGui::Text(L("Squad %d | role: %s", "Отряд %d | роль: %s"), tactical->squadId, role);
+            if (tactical->role == NpcSquadRole::Flanker)
+                ImGui::Text(
+                    L("Covering fire ready: %s (%.1f s)",
+                        "Прикрывающий огонь готов: %s (%.1f с)"),
+                    tactical->squadCoveringFireReady
+                    ? L("yes", "да")
+                    : L("no", "нет"),
+                    tactical->squadCoveringFireTime);
             if (tactical->squadBuddy != INVALID_ENTITY)
                 ImGui::Text(L("Partner: NPC %u", "Напарник: NPC %u"), static_cast<unsigned>(tactical->squadBuddy));
             if (modules->squadRadio && tactical->radio.remaining > 0.0f)
@@ -3047,9 +3217,11 @@ static void RenderNpcCombatLab(
                 ImGui::TextUnformatted(L("Partial reload deferred while partner reloads",
                     "Дозарядка отложена, пока напарник перезаряжается"));
             if (tactical->squadHintTime > 0.0f)
-                ImGui::Text(L("Ally report from NPC %u | %.1f s left",
-                    "Сообщение от NPC %u | осталось %.1f с"),
-                    static_cast<unsigned>(tactical->squadHintSource), tactical->squadHintTime);
+                ImGui::Text(L("Ally report from NPC %u: target Entity %u | %.1f s left",
+                    "Сообщение от NPC %u: цель Entity %u | осталось %.1f с"),
+                    static_cast<unsigned>(tactical->squadHintSource),
+                    static_cast<unsigned>(tactical->squadHintTarget),
+                    tactical->squadHintTime);
         }
         ImGui::Text(L(
             "Cover: %s | moving to peek: %s | exposed: %s",
@@ -3058,6 +3230,16 @@ static void RenderNpcCombatLab(
                 ? L("assigned", "назначено") : L("none", "нет"),
             tactical->movingToPeek ? L("yes", "да") : L("no", "нет"),
             tactical->exposed ? L("yes", "да") : L("no", "нет"));
+        ImGui::Text(L(
+            "Lost contact: %s | timer: %.2f | observations: %d",
+            "Потеря контакта: %s | таймер: %.2f | наблюдений: %d"),
+            NpcSimulationStudio::russianInterface
+                ? NpcTacticalComponent::ContactPhaseNameRu(
+                    tactical->contactPhase)
+                : NpcTacticalComponent::ContactPhaseName(
+                    tactical->contactPhase),
+            tactical->contactPhaseTimer,
+            tactical->contactObservationAttempts);
     }
     ImGui::Text(L("Forced dodge: %s", "Принудительный уклон: %s"),
         NpcCombatDebugCommandSystem::HasActiveDodge(npc)
@@ -3960,6 +4142,71 @@ void EditorUI::RenderWeaponGripPlayWindow(
     ImGui::SetNextWindowSize(ImVec2(280.0f, 0.0f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Animation Tools"))
     {
+        auto* garmentMesh=m_animationStudioTarget==INVALID_ENTITY ? nullptr : registry.GetComponent<MeshRendererComponent>(m_animationStudioTarget);
+        auto* garment=garmentMesh ? garmentMesh->model : nullptr;
+        if(!garment || !garment->fabricEnabled) {
+            registry.ForEach<MeshRendererComponent>([&](Entity,MeshRendererComponent& m){
+                if((!garment || !garment->fabricEnabled) && m.model && m.model->fabricEnabled)
+                    garment=m.model;
+            });
+        }
+        if(garment && garment->fabricEnabled) {
+            static int item=0;
+            item=std::clamp(item,0,int(garment->fabrics.size())-1);
+            if(ImGui::BeginCombo("Garment",garment->fabrics[item].label.c_str())){
+                for(int i=0;i<int(garment->fabrics.size());i++)
+                    if(ImGui::Selectable(garment->fabrics[i].label.c_str(),item==i))item=i;
+                ImGui::EndCombo();
+            }
+            auto& settings=garment->fabrics[item];
+            ImGui::SetNextItemWidth(125.f);
+            ImGui::SliderFloat("Cloth motion",&settings.strength,0,30,"%.1f%%",ImGuiSliderFlags_AlwaysClamp);
+            if(ImGui::Button("Fabric settings...")) ImGui::OpenPopup("Garment fabric");
+            if(ImGui::BeginPopup("Garment fabric")){
+                static int section=0;
+                const bool pants=settings.kind=="PANTS" || settings.kind=="SKIRT";
+                const bool top=settings.kind=="SHIRT" || settings.kind=="JACKET";
+                const char* zones[]={"Hem",pants?"Waist":top?"Torso":"Upper",
+                    pants?"Left leg":top?"Left sleeve":"Left side",pants?"Right leg":top?"Right sleeve":"Right side"};
+                static const char* materials[]={"Cotton","Denim","Leather","Light synthetic","Heavy field fabric"};
+                static const char* note="";
+                ImGui::PushItemWidth(180.f);
+                for(int i=0;i<4;i++) if(!settings.regions[i].empty()) zones[i]=settings.regions[i].c_str();
+                ImGui::Combo("Section",&section,zones,4);
+                auto& z=settings.zones[section];
+                if(ImGui::Combo("Preset",&z.preset,materials,5))z=fabricPresets[z.preset];
+                if(ImGui::Button("Reapply preset"))z=fabricPresets[z.preset];
+                auto slider=[](const char* label,float& v,float lo,float hi){
+                    ImGui::SliderFloat(label,&v,lo,hi,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+                };
+                slider("Stiffness",z.stiffness,5,40);
+                slider("Damping",z.damping,2,30);
+                slider("Inertia",z.inertia,0,2);
+                slider("Max distance (cm)",z.limit,0,6);
+                slider("Gravity (cm)",z.gravity,0,3);
+                slider("Wind (cm)",z.wind,0,3);
+                slider("Vertical",z.vertical,0,2);
+                slider("Horizontal",z.horizontal,0,2);
+                if(settings.freeEdge){
+                    ImGui::Separator();
+                    ImGui::TextUnformatted("Free edge");
+                    slider("Length (cm)",settings.flapLength,2,100);
+                    slider("Swing damping",settings.flapDamping,2,30);
+                    slider("Swing inertia",settings.flapInertia,0,3);
+                    slider("Gusts",settings.flapWind,0,4);
+                }
+                if(ImGui::Button("Save settings"))note=garment->SaveFabric()?"Saved .fabric.json":"Save failed";
+                ImGui::SameLine();
+                if(ImGui::Button("Load settings"))note=garment->LoadFabric()?"Loaded .fabric.json":"No valid settings";
+                if(ImGui::Button("Reset all from GLB")){garment->fabrics=garment->importedFabrics;note="Restored imported settings";}
+                ImGui::TextUnformatted(note);
+                ImGui::PopItemWidth();
+                ImGui::EndPopup();
+            }
+        } else {
+            ImGui::SetNextItemWidth(125.f);
+            ImGui::SliderFloat("Cloth motion",&ShirtMotion::strengthPercent,0,30,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);
+        }
         if (ImGui::Checkbox(NpcSimulationStudio::russianInterface
             ? "Студия логики NPC###NpcLogicStudioToggle"
             : "NPC Logic Studio###NpcLogicStudioToggle",
@@ -4121,6 +4368,8 @@ void EditorUI::RenderWeaponGripPlayWindow(
     if (animation)
     {
         animation->socketPreviewEnabled = previewActive;
+        animation->previewSourceOnly = false;
+        if (armsAnimation) armsAnimation->previewSourceOnly = false;
         // Individual tabs opt into this below. Clearing it here prevents a
         // stale FP-source mode after switching back to Controls or Combat.
         animation->socketPreviewFirstPersonFromWorld = false;
@@ -4141,13 +4390,26 @@ void EditorUI::RenderWeaponGripPlayWindow(
     }
 
     const ImGuiIO& io = ImGui::GetIO();
+
     const float panelWidth = std::clamp(
         io.DisplaySize.x * 0.46f, 620.0f, 820.0f);
-    const float panelTop = (std::min)(90.0f, io.DisplaySize.y * 0.12f);
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - panelWidth, panelTop), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(panelWidth, io.DisplaySize.y - panelTop), ImGuiCond_Always);
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove |
-        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse;
+
+    const float panelTop =
+        (std::min)(90.0f, io.DisplaySize.y * 0.12f);
+
+    // Начальная позиция только при первом открытии
+    ImGui::SetNextWindowPos(
+        ImVec2(io.DisplaySize.x - panelWidth, panelTop),
+        ImGuiCond_FirstUseEver);
+
+    // Начальный размер
+    ImGui::SetNextWindowSize(
+        ImVec2(panelWidth, io.DisplaySize.y - panelTop),
+        ImGuiCond_FirstUseEver);
+
+    // Разрешаем перемещение и изменение размера
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoCollapse;
     if (!ImGui::Begin("Animation Studio", &m_socketStudioOpen, flags))
     {
         ImGui::End();
@@ -4157,6 +4419,7 @@ void EditorUI::RenderWeaponGripPlayWindow(
     ImGui::PushStyleColor(ImGuiCol_ChildBg, COL_HEADER);
     ImGui::BeginChild("##AnimationStudioHeader", ImVec2(0.0f, 72.0f), true);
     ImGui::TextColored(COL_ACCENT, "ANIMATION STUDIO");
+  
     ImGui::SameLine();
     ImGui::TextDisabled(npcTarget
         ? "  NPC pose asset editor (3P only)" : "  Player pose asset editor");
@@ -4194,7 +4457,7 @@ void EditorUI::RenderWeaponGripPlayWindow(
     }
 
     ImGui::SetNextItemWidth(150.0f);
-    InputStringValue("Preset", m_animationStudioProfileName);
+    InputStringValue("Animation preset", m_animationStudioProfileName);
     const std::string quickAnimationPath =
         AnimationStudioPath(m_animationStudioProfileName);
     ImGui::SameLine();
@@ -4251,10 +4514,32 @@ void EditorUI::RenderWeaponGripPlayWindow(
             }
 
             ImGui::SeparatorText("Preview Context");
+            const auto matchView = [](AnimationComponent* from, const AssimpModelClass* src,
+                                      AnimationComponent* to, const AssimpModelClass* dst) {
+                if (!from || !src || !to || !dst) return;
+                const auto* a = src->GetAnimation(from->socketPreviewClip);
+                if (!a) return;
+                const int index = dst->FindAnimationIndexByName(a->name);
+                const auto* b = dst->GetAnimation(index);
+                if (!b) return;
+                const float phase = a->duration > 0 && a->ticksPerSecond > 0
+                    ? from->socketPreviewTime * a->ticksPerSecond / a->duration : 0;
+                to->socketPreviewClip = index;
+                to->socketPreviewTime = b->ticksPerSecond > 0
+                    ? std::clamp(phase, 0.0f, .999999f) * b->duration / b->ticksPerSecond : 0;
+                to->currentTime = to->socketPreviewTime;
+                to->socketPreviewPlaying = from->socketPreviewPlaying;
+            };
+            ImGui::Checkbox("Raw Animation", &m_previewSourceOnly);
+            ImGui::SameLine();
+            ImGui::Checkbox("Show Skeleton", &m_previewSkeleton);
+            if (m_previewSourceOnly)
+                ImGui::TextDisabled("Base clip only at 1x. Studio keys, upper layer and IK bypassed.");
             ImGui::Checkbox("Live preview", &m_socketStudioClipPreview);
             ImGui::SameLine();
             if (ImGui::RadioButton("Third Person", m_animationStudioControllerView == 0))
             {
+                if (m_animationStudioControllerView == 1) matchView(armsAnimation, armsModel, animation, model);
                 m_animationStudioControllerView = 0;
                 m_animationStudioKeyLayer = 0;
                 if (m_cameraController)
@@ -4268,6 +4553,7 @@ void EditorUI::RenderWeaponGripPlayWindow(
                 ImGui::BeginDisabled(!armsAnimation || !armsModel);
                 if (ImGui::RadioButton("First Person", m_animationStudioControllerView == 1))
                 {
+                    if (m_animationStudioControllerView == 0) matchView(animation, model, armsAnimation, armsModel);
                     m_animationStudioControllerView = 1;
                     m_animationStudioKeyLayer = 0;
                     if (m_cameraController)
@@ -4291,6 +4577,26 @@ void EditorUI::RenderWeaponGripPlayWindow(
                 ? armsAnimation : animation;
             const AssimpModelClass* controlModel = editFirstPerson
                 ? armsModel : model;
+            if (weapon && weapon->foyeGrip) {
+                ImGui::TextColored(COL_GREEN,"Foyeblend / %s / %s",weapon->rifleIdleAnimation.c_str(),
+                    editFirstPerson ? (weapon->separateFPGrip ? "FP override" : "FP shared source") : "3P");
+                if (ImGui::Button("Preview Blender grip")) {
+                    const int index = controlModel->FindAnimationIndexBySemanticName(weapon->rifleIdleAnimation);
+                    if (index >= 0) {
+                        m_socketStudioClipPreview = m_previewSourceOnly = true;
+                        m_socketStudioPreviewWorldClipInFirstPerson = false;
+                        animation->socketPreviewFirstPersonFromWorld = false;
+                        controlAnimation->socketPreviewClip = index;
+                        controlAnimation->socketPreviewTime = 0.f;
+                        controlAnimation->socketPreviewPlaying = false;
+                        m_weaponProfileStatus.clear();
+                    } else m_weaponProfileStatus = "Publish this action for the selected rig first.";
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Reload this grip"))
+                    ReloadFoyeView(*weapon,editFirstPerson,m_weaponProfileStatus);
+                if (!m_weaponProfileStatus.empty()) ImGui::TextWrapped("%s",m_weaponProfileStatus.c_str());
+            }
             if (controlAnimation->socketPreviewClip < 0 ||
                 !controlModel->GetAnimation(controlAnimation->socketPreviewClip))
                 controlAnimation->socketPreviewClip = 0;
@@ -4319,6 +4625,12 @@ void EditorUI::RenderWeaponGripPlayWindow(
                 ImGui::EndCombo();
             }
 
+            controlAnimation->previewSourceOnly = m_previewSourceOnly;
+            if (m_previewSourceOnly) {
+                controlAnimation->socketPreviewBlendEnabled = false;
+                m_animationStudioKeyLayer = 0;
+            }
+            ImGui::BeginDisabled(m_previewSourceOnly);
             if (ImGui::Checkbox("Preview upper-body layer",
                     &controlAnimation->socketPreviewBlendEnabled))
             {
@@ -4332,6 +4644,7 @@ void EditorUI::RenderWeaponGripPlayWindow(
                     m_animationStudioKeyLayer = 0;
                 m_animationStudioBone.clear();
             }
+            ImGui::EndDisabled();
             const AssimpModelClass::AnimationClip* upperClip = nullptr;
             if (controlAnimation->socketPreviewBlendEnabled)
             {
@@ -4415,12 +4728,17 @@ void EditorUI::RenderWeaponGripPlayWindow(
                 }
             }
             ImGui::SeparatorText("Final runtime pose");
+            const auto* armSource = upperClip ? upperClip : baseClip;
+            if (armSource && WeaponIKSystem::UseBakedHands(armSource->name))
+                ImGui::TextColored(COL_GREEN, "Blender hands: attachment IK bypassed for this clip (3P + FP).");
+            ImGui::BeginDisabled(m_previewSourceOnly);
             ImGui::Checkbox("Apply full runtime IK stack",
                 &m_animationStudioFullRuntimePreview);
+            ImGui::EndDisabled();
             animation->socketPreviewApplyIK =
-                m_animationStudioFullRuntimePreview;
+                !m_previewSourceOnly && m_animationStudioFullRuntimePreview;
             animation->socketPreviewApplyPunchIK =
-                m_animationStudioFullRuntimePreview && runtimePunchVariant >= 0;
+                !m_previewSourceOnly && m_animationStudioFullRuntimePreview && runtimePunchVariant >= 0;
             if (runtimePunchVariant >= 0)
             {
                 animation->socketPreviewPunchVariant = runtimePunchVariant;
@@ -4460,6 +4778,9 @@ void EditorUI::RenderWeaponGripPlayWindow(
                         ? clip->ticksPerSecond : 24.0f;
                     return clip->duration / clipRate;
                 };
+                const float frameStep = controlClip->sampleStep > 0.0f
+                    ? controlClip->sampleStep : 1.0f / 60.0f;
+                ImGui::TextDisabled("Sample %.0f   |   %.2f fps", std::round(time / frameStep), 1.0f / frameStep);
                 const auto syncPreviewTimes = [&]()
                 {
                     if (controlAnimation->socketPreviewBlendEnabled &&
@@ -4494,7 +4815,7 @@ void EditorUI::RenderWeaponGripPlayWindow(
                 ImGui::SameLine();
                 if (ImGui::Button("< Frame"))
                 {
-                    time = (std::max)(0.0f, time - 1.0f / 30.0f);
+                    time = (std::max)(0.0f, time - frameStep);
                     syncPreviewTimes();
                     controlAnimation->socketPreviewPlaying = false;
                 }
@@ -4506,7 +4827,7 @@ void EditorUI::RenderWeaponGripPlayWindow(
                 ImGui::SameLine();
                 if (ImGui::Button("Frame >"))
                 {
-                    time = (std::min)(previewEnd, time + 1.0f / 30.0f);
+                    time = (std::min)(previewEnd, time + frameStep);
                     syncPreviewTimes();
                     controlAnimation->socketPreviewPlaying = false;
                 }
@@ -4628,6 +4949,7 @@ void EditorUI::RenderWeaponGripPlayWindow(
                 }
                 ImGui::EndChild();
                 ImGui::SameLine();
+                ImGui::BeginDisabled(m_previewSourceOnly);
                 ImGui::BeginChild("##ControlDetails", ImVec2(0.0f, 330.0f), true);
                 ImGui::TextColored(COL_ACCENT, "DETAILS");
                 ImGui::Text("Control: %s",
@@ -4858,6 +5180,7 @@ void EditorUI::RenderWeaponGripPlayWindow(
                 }
                 ImGui::EndChild();
 
+                ImGui::EndDisabled();
                 const ImVec2 timelineStart = ImGui::GetCursorScreenPos();
                 const float timelineWidth = ImGui::GetContentRegionAvail().x;
                 const float timelineHeight = 28.0f;
@@ -5161,15 +5484,11 @@ void EditorUI::RenderWeaponGripPlayWindow(
                 ? weapon->firstPersonGrip : weapon->worldGrip;
             ImGui::TextColored(COL_TEXT_DIM, "Editing %s grip",
                 firstPerson ? "FIRST PERSON" : "THIRD PERSON");
-            ImGui::BeginDisabled(firstPerson);
-            if (ImGui::Button("Import sockets from Blender export",
-                    ImVec2(-1.0f, 0.0f)))
-                sceneManager.ImportBlenderWeaponSockets(
-                    *weapon, m_weaponProfileStatus);
-            ImGui::EndDisabled();
-            ImGui::TextDisabled(firstPerson
-                ? "Blender socket import updates the third-person grip only."
-                : "Reads Kevin_Combat_Game.sockets.json; profile stays unchanged until Save.");
+            if (ImGui::Button("Reload Foyeblend grip for this view", ImVec2(-1,0)))
+                ReloadFoyeView(*weapon,firstPerson,m_weaponProfileStatus);
+            ImGui::TextWrapped("%s",m_weaponProfileStatus.c_str());
+            if (!weapon->foyeGrip && !firstPerson && ImGui::Button("Legacy M4 sockets"))
+                sceneManager.ImportBlenderWeaponSockets(*weapon,m_weaponProfileStatus);
             ImGui::Separator();
             const char* sockets[] = { "Right hand / weapon", "Left hand target", "Muzzle" };
             if (ImGui::BeginCombo("Selected socket", sockets[m_socketStudioSocket]))
@@ -5746,8 +6065,7 @@ void EditorUI::RenderWeaponGripPlayWindow(
                     animation->meleeActions.guardFirstPersonClip, -1,
                     "1P guard position");
             if (!npcTarget)
-                ImGui::Checkbox("LMB attack requires guard",
-                    &animation->meleeActions.attackRequiresGuard);
+                ImGui::TextDisabled("Hold Aim to guard, then press LMB to punch.");
             ImGui::SeparatorText("Weighted attack action (LMB pressed)");
             ImGui::SeparatorText("Animation sources");
             ImGui::TextDisabled(npcTarget
@@ -6048,9 +6366,10 @@ void EditorUI::RenderWeaponGripPlayWindow(
             float offset = DirectX::XMConvertToDegrees(weapon->firstPersonPitchOffset);
             if (ImGui::DragFloat("Arms pitch offset", &offset, 0.25f, -90.0f, 90.0f, "%.1f deg"))
                 weapon->firstPersonPitchOffset = DirectX::XMConvertToRadians(offset);
-            if (ImGui::Button("Copy third-person grip to FP", ImVec2(-1.0f, 0.0f)))
-                weapon->firstPersonGrip = weapon->worldGrip;
-            ImGui::TextDisabled("Save weapon profile to keep arms offset, FP grip and IK.");
+            if (weapon->foyeGrip) {
+                if (ImGui::Button("Reload FP grip only")) ReloadFoyeView(*weapon,true,m_weaponProfileStatus);
+                ImGui::TextDisabled("Save the FP grip in Foyeblend.");
+            } else ImGui::TextDisabled("Save weapon profile to keep arms offset, FP grip and IK.");
             ImGui::EndTabItem();
         }
         if (weapon && ImGui::BeginTabItem("Weapon Profile"))
@@ -6068,7 +6387,7 @@ void EditorUI::RenderWeaponGripPlayWindow(
     if (ImGui::CollapsingHeader("Save / Export"))
     {
         ImGui::TextDisabled("Animation preset: %s", quickAnimationPath.c_str());
-        if (weapon)
+        if (weapon && !weapon->foyeGrip)
         {
             const std::string weaponPath =
                 SceneManager::WeaponProfilePath(weapon->gripProfileName);
@@ -6165,7 +6484,7 @@ void EditorUI::RenderSocketStudioGizmo(SceneManager& sceneManager,
 
     if (m_animationStudioControllersActive)
     {
-        if (!m_socketStudioClipPreview || m_animationStudioBone.empty())
+        if (!m_socketStudioClipPreview || (!m_previewSkeleton && m_animationStudioBone.empty()))
             return;
         const bool firstPersonControl = !npcTarget &&
             m_animationStudioControllerView == 1;
@@ -6185,6 +6504,31 @@ void EditorUI::RenderSocketStudioGizmo(SceneManager& sceneManager,
         const auto* poseTransform = registry.GetComponent<TransformComponent>(poseEntity);
         if (!poseAnimation || !poseMesh || !poseMesh->model || !poseTransform)
             return;
+        if (m_previewSkeleton)
+        {
+            const XMMATRIX mvp = poseTransform->GetWorldMatrix() * view * projection;
+            const auto project = [&](const std::string& bone, ImVec2& pixel) {
+                XMMATRIX m;
+                if (!poseMesh->model->TryGetBoneModelTransform(*poseAnimation, bone, m))
+                    return false;
+                XMFLOAT4 q;
+                XMStoreFloat4(&q, XMVector3Transform(m.r[3], mvp));
+                if (!(q.w > 0.0001f && q.z >= 0 && q.z <= q.w)) return false;
+                pixel = ImVec2((1 + q.x / q.w) * display.x * .5f,
+                               (1 - q.y / q.w) * display.y * .5f);
+                return true;
+            };
+            auto* draw = ImGui::GetBackgroundDrawList();
+            for (const auto& link : poseMesh->model->PreviewBoneLinks())
+            {
+                ImVec2 a, b;
+                if (!project(link.first, a) || !project(link.second, b)) continue;
+                draw->AddLine(a, b, IM_COL32(0, 25, 45, 205), 4.0f);
+                draw->AddLine(a, b, IM_COL32(95, 235, 255, 255), 2.0f);
+                draw->AddCircleFilled(b, 3, IM_COL32(255, 202, 85, 255));
+            }
+        }
+        if (m_animationStudioBone.empty() || poseAnimation->previewSourceOnly) return;
         const bool editUpperLayer = poseAnimation->socketPreviewBlendEnabled &&
             m_animationStudioKeyLayer == 1 &&
             poseMesh->model->GetAnimation(poseAnimation->socketPreviewUpperClip);
@@ -7236,6 +7580,11 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
             1.0f, 0.0f, vitals->maxHealth);
         ImGui::DragFloat("Max health##character_vitals", &vitals->maxHealth,
             1.0f, 0.0f, 10000.0f);
+        ImGui::DragFloat("Bleeding HP/sec##character_vitals", &vitals->bleedingRate,
+            0.05f, 0.0f, 5.0f);
+        if (vitals->bleedingRate > 0.0f)
+            ImGui::Text("Bandage progress: %.1f / 2.0 sec",
+                vitals->firstAidProgress);
 
 
 
@@ -7541,6 +7890,7 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
 
                 ImGui::Text("Repair target: %u", static_cast<unsigned>(brain->repairTarget));
                 ImGui::ProgressBar(brain->repairScore, ImVec2(-1.0f, 0.0f), "Utility repair score");
+                ImGui::Text("Medical score: %.2f", brain->medicalScore);
                 if (brain->state == NpcState::Repairing)
                     ImGui::ProgressBar(brain->repairProgress, ImVec2(-1.0f, 0.0f), "Repair progress");
 
@@ -7907,13 +8257,16 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
             ImGui::Checkbox("On duty", &crew->onDuty);
             ImGui::SliderFloat(
                 "Repair skill", &crew->repairSkill, 0.25f, 2.0f, "%.2f x");
+            ImGui::SliderFloat(
+                "Medical skill", &crew->medicalSkill, 0.25f, 2.0f, "%.2f x");
             ImGui::TextDisabled(
                 "Assigned task: %s",
                 EditorEntityDebugLabel(registry, crew->assignedTask).c_str());
             ImGui::TextDisabled("Completed tasks: %u", crew->completedTasks);
             ImGui::TextWrapped(
                 "The crew coordinator distributes incidents between on-duty NPCs. "
-                "Engineers receive the strongest repair affinity.");
+                "Engineers receive the strongest repair affinity. "
+                "Medics compare injury urgency with repair priority.");
             if (ImGui::Button("Remove Crew Member", ImVec2(-1.0f, 0.0f)))
                 registry.RemoveComponent<CrewMemberComponent>(entity);
         }
@@ -8412,7 +8765,8 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
                 {
                     const auto* ownerInventory =
                         registry.GetComponent<InventoryComponent>(ownership->owner);
-                    if (ownerInventory && ownerInventory->Contains(entity))
+                    const auto* ownerHands = registry.GetComponent<HandsComponent>(ownership->owner);
+                    if (ownerInventory && (ownerInventory->Contains(registry.Context<ContainerRegistry>(), entity) || (ownerHands && ownerHands->Weapon() == entity)))
                         storedOwner = ownership->owner;
                 }
             }
@@ -8516,10 +8870,11 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
     {
         const bool jumpHere = prepareJump("inventory");
         const bool inventoryOpen = ImGui::CollapsingHeader(
-            "Inventory (3 Slots)", ImGuiTreeNodeFlags_DefaultOpen);
+            "Inventory / Quick access", ImGuiTreeNodeFlags_DefaultOpen);
         finishJump(jumpHere);
         if (inventoryOpen)
         {
+            if (ImGui::Button("Item Spawner...")) m_showItemSpawner = true;
             ImGui::TextDisabled(
                 "Choose an existing weapon entity. Stored weapons are hidden; "
                 "Drop restores them as world pickups.");
@@ -8537,7 +8892,7 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
                 ++slot)
             {
                 ImGui::PushID(static_cast<int>(slot));
-                Entity item = inventory->slots[slot].item;
+                Entity item = inventory->GetItem(slot);
                 const std::string label = "Slot " + std::to_string(slot + 1);
 
                 ImGui::Text("%s", label.c_str());
@@ -8547,9 +8902,10 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
                     ImGui::TextColored(COL_ACCENT, "ACTIVE");
                 }
 
+                const auto* linkedItem = registry.Context<ItemRegistry>().Get(inventory->shortcuts[slot].Item());
                 const std::string preview = item != INVALID_ENTITY
                     ? EditorEntityDebugLabel(registry, item)
-                    : "<Empty - select a weapon>";
+                    : linkedItem ? "Item #" + std::to_string(linkedItem->definitionID) : "<Empty - select a weapon>";
                 if (ImGui::BeginCombo("Stored weapon", preview.c_str()))
                 {
                     for (Entity candidate : weaponCandidates)
@@ -8596,7 +8952,7 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
                                 StoreEditorWeaponInSlot(
                                     registry, entity, candidate, slot);
                             SetEditorStatus(EditorInventoryStatusMessage(result.status));
-                            item = inventory->slots[slot].item;
+                            item = inventory->GetItem(slot);
                         }
                         ImGui::EndDisabled();
                     }
@@ -8650,7 +9006,15 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
                 }
 
                 ImGui::SameLine();
-                ImGui::BeginDisabled(item == INVALID_ENTITY);
+                ImGui::BeginDisabled(inventory->shortcuts[slot].IsEmpty());
+                if (ImGui::SmallButton("Unlink"))
+                {
+                    InventorySystem::BindShortcut(registry, entity, slot, {});
+                    SetEditorStatus("Shortcut cleared.");
+                }
+                ImGui::EndDisabled();
+                ImGui::BeginDisabled(inventory->GetItem(slot) == INVALID_ENTITY);
+                ImGui::SameLine();
                 if (ImGui::SmallButton("Drop To World"))
                 {
                     const InventoryOperation result =
@@ -8658,7 +9022,7 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
                     SetEditorStatus(result
                         ? "Dropped weapon from slot " + std::to_string(slot + 1)
                         : EditorInventoryStatusMessage(result.status));
-                    item = inventory->slots[slot].item;
+                    item = inventory->GetItem(slot);
                 }
                 ImGui::EndDisabled();
 
@@ -8667,28 +9031,70 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
             }
 
             ImGui::Text("Stored: %zu / %zu",
-                inventory->GetItemCount(),
-                InventoryComponent::SlotCount);
+                inventory->GetItemCount(registry.Context<ContainerRegistry>()),
+                inventory->Capacity(registry.Context<ContainerRegistry>()));
             if (ImGui::Button("Repair Stored States", ImVec2(-1.0f, 0.0f)))
             {
                 InventorySystem::Sanitize(registry, entity);
-                for (const InventorySlot& slot : inventory->slots)
-                {
-                    if (!slot.IsEmpty())
-                        SetEditorStoredWeaponState(registry, slot.item);
-                }
+                for (auto id : inventory->containerIDs)
+                    if (const auto* bag = registry.Context<ContainerRegistry>().Get(id))
+                    for (const auto& cell : bag->cells)
+                        if (cell.Weapon() != INVALID_ENTITY)
+                            SetEditorStoredWeaponState(registry, cell.Weapon());
                 SetEditorStatus("Inventory links and stored weapon states repaired");
             }
-            if (ImGui::Button("Remove Inventory", ImVec2(-1.0f, 0.0f)))
+            if (ImGui::TreeNode("Storage containers"))
             {
-                for (std::size_t slot = 0;
-                    slot < InventoryComponent::SlotCount;
-                    ++slot)
+                std::uint32_t removeId = UINT32_MAX;
+                for (auto id : inventory->containerIDs)
                 {
-                    DropEditorInventorySlot(registry, entity, slot);
+                    const auto* container = registry.Context<ContainerRegistry>().Get(id);
+                    if (!container) continue;
+                    const auto& bag = *container;
+                    ImGui::PushID(static_cast<int>(bag.id));
+                    ImGui::Text("%s: %zu / %zu", bag.name.c_str(), bag.Used(), bag.cells.size());
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(bag.Used() != 0 || bag.id == inventory->pocketsID);
+                    if (ImGui::SmallButton("Remove empty")) removeId = bag.id;
+                    ImGui::EndDisabled();
+                    for (const auto& cell : bag.cells)
+                    {
+                        if (cell.IsEmpty()) continue;
+                        if (cell.Weapon() != INVALID_ENTITY)
+                            ImGui::BulletText("%s", EditorEntityDebugLabel(registry, cell.Weapon()).c_str());
+                        else if (const auto* item = registry.Context<ItemRegistry>().Get(cell.Item()))
+                            ImGui::BulletText("Item #%u", item->definitionID);
+                    }
+                    ImGui::PopID();
                 }
+                if (removeId != UINT32_MAX)
+                    InventorySystem::RemoveContainer(*inventory, registry.Context<ContainerRegistry>(), removeId);
+                static char storageName[64] = "Backpack";
+                static int storageSize = 12;
+                ImGui::InputText("Container name", storageName, sizeof(storageName));
+                ImGui::SliderInt("Cells", &storageSize, 1, int(InventoryComponent::MaxCells));
+                if (ImGui::Button("Add storage"))
+                {
+                    if (!InventorySystem::AddContainer(*inventory, registry.Context<ContainerRegistry>(), storageName, storageSize))
+                        SetEditorStatus("Check container name and capacity");
+                }
+                ImGui::TreePop();
+            }
+            const auto* hands = registry.GetComponent<HandsComponent>(entity);
+            if (hands && !hands->IsEmpty()) ImGui::Text("Hands occupied: %u / 2", hands->OccupiedHands());
+            const auto* worn = registry.GetComponent<EquipmentComponent>(entity);
+            const bool hasGear = worn && std::any_of(worn->equipmentInstances.begin(), worn->equipmentInstances.end(),
+                [](const InventoryCell& cell) { return !cell.IsEmpty(); });
+            ImGui::BeginDisabled(hasGear || inventory->GetItemCount(registry.Context<ContainerRegistry>()) != 0 || (hands && !hands->IsEmpty()));
+            const bool removeInventory = ImGui::Button("Remove Inventory", ImVec2(-1.0f, 0.0f));
+            ImGui::EndDisabled();
+            if (removeInventory)
+            {
+                for (auto id : inventory->containerIDs)
+                    registry.Context<ContainerRegistry>().Destroy(id);
+                registry.RemoveComponent<HandsComponent>(entity);
                 registry.RemoveComponent<InventoryComponent>(entity);
-                SetEditorStatus("Inventory removed; stored weapons restored to world");
+                SetEditorStatus("Empty inventory removed");
             }
         }
     }
@@ -10428,7 +10834,7 @@ void EditorUI::RenderComponentManager(SceneManager& sceneManager, Entity entity)
             ImGui::BeginDisabled(hasInventory);
             if (ImGui::Selectable("  Inventory Component"))
             {
-                registry.AddComponent<InventoryComponent>(entity, InventoryComponent{});
+                InventorySystem::EnsureInventory(registry, entity);
                 InventorySystem::EnsureInventory(registry, entity);
                 ImGui::CloseCurrentPopup();
             }
@@ -11320,6 +11726,8 @@ void EditorUI::RenderFogPanel(SceneManager& sceneManager)
     ImGui::SliderFloat("Sun Intensity", &world.sunIntensity, 0.0f, 20.0f);
 
     ImGui::SliderFloat("Ambient Strength", &world.ambientStrength, 0.0f, 2.0f);
+
+    ImGui::Checkbox("Enabled Shadows", &world.shadowsEnabled);
 
     ImGui::Checkbox("Enabled Fog", &world.fogEnabled);
 

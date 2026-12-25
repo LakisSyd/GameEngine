@@ -63,10 +63,51 @@ struct PixelInputType
     float  fogFactor             : FOG;
 };
 
-PixelInputType PBRVertexShader(VertexInputType input)
+struct MorphDelta { float3 position; float3 normal; };
+StructuredBuffer<MorphDelta> morphDeltas : register(t12);
+cbuffer MorphConstants : register(b10)
+{
+    uint activeTargets;
+    uint clothBase, clothEnabled, flapBase;
+    float4 morphEntries[16]; // first element index, weight
+    float4 clothMotion;
+    float4 sectionMotion[4];
+    float4 flapMotion[3];
+};
+
+PixelInputType PBRVertexShader(VertexInputType input, uint vertexId : SV_VertexID)
 {
     PixelInputType output;
     input.position.w = 1.0f;
+    [loop]
+    for (uint target = 0; target < activeTargets; ++target)
+    {
+        float2 entry = morphEntries[target].xy;
+        MorphDelta delta = morphDeltas[(uint)entry.x + vertexId];
+        input.position.xyz += delta.position * entry.y;
+        input.normal += delta.normal * entry.y;
+    }
+
+    [branch] if (clothEnabled != 0)
+    {
+        MorphDelta raw = morphDeltas[clothBase + vertexId];
+        uint3 a = asuint(raw.position), b = asuint(raw.normal);
+        float3 lo = f16tof32(a & 65535u), hi = f16tof32(a >> 16u);
+        float3 lo2 = f16tof32(b & 65535u), hi2 = f16tof32(b >> 16u);
+        float3 a0=float3(lo.x,hi.x,lo.y), a1=float3(hi.y,lo.z,hi.z);
+        float3 a2=float3(lo2.x,hi2.x,lo2.y), a3=float3(hi2.y,lo2.z,hi2.z);
+        if (clothEnabled >= 2)
+            input.position.xyz += a0*sectionMotion[0].xyz + a1*sectionMotion[1].xyz
+                                + a2*sectionMotion[2].xyz + a3*sectionMotion[3].xyz;
+        else
+            input.position.xyz += a0*clothMotion.x+a1*clothMotion.y+a2*clothMotion.z+a3*clothMotion.w;
+    }
+
+    [branch] if (clothEnabled == 3)
+    {
+        float3 w = morphDeltas[flapBase + vertexId].position;
+        input.position.xyz += w.x*flapMotion[0].xyz + w.y*flapMotion[1].xyz + w.z*flapMotion[2].xyz;
+    }
 
     float4 skinnedPos = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float3 skinnedNormal = float3(0.0f, 0.0f, 0.0f);

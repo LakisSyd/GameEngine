@@ -1,4 +1,4 @@
-﻿# Карта кода и методов DX_FrameWork
+# Карта кода и методов DX_FrameWork
 
 Этот документ нужен, чтобы не переписывать уже существующие методы. Если ты хочешь добавить новую фичу, сначала найди похожий пункт здесь.
 
@@ -927,7 +927,7 @@ NpcUtilitySystem.h
 Файл:
 
 ```text
-src/Gameplay/AI/CrewTaskCoordinator.h
+src/Gameplay/AI/Crew/CrewTaskCoordinator.h
 ```
 
 #### `Update`
@@ -1023,8 +1023,8 @@ StateSystem.h
 Файлы:
 
 ```text
-src/Gameplay/AI/NpcNavMeshSystem.h
-src/Gameplay/AI/NpcNavMeshSystem.cpp
+src/Gameplay/AI/Navigation/NpcNavMeshSystem.h
+src/Gameplay/AI/Navigation/NpcNavMeshSystem.cpp
 ```
 
 #### `FindNextWaypoint`

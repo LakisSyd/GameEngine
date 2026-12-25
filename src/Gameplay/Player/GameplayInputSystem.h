@@ -12,16 +12,16 @@ class InputClass;
 class CameraController;
 class GameTimer;
 class WeaponPickupSystem;
-class ECSRegistry;
+class SceneManager;
 class CameraClass;
 
 // Gameplay code asks for an action, never for a physical key or mouse button.
 enum class GameAction : std::size_t
 {
     MoveForward, MoveBackward, MoveLeft, MoveRight, Jump, Sprint,
-    Fire, Aim, PrecisionAim, Reload, Interact, CloseInteraction, Repair,
+    Fire, Aim, PrecisionAim, Reload, Interact, CloseInteraction, Repair, FirstAid,
     ToggleView, TogglePause, SlowerTime, FasterTime,
-    DropWeapon, Slot1, Slot2, Slot3, ToggleDebugHud, ToggleEventLog,
+    DropItem, Slot1, Slot2, Slot3, ToggleDebugHud, ToggleEventLog,
     PrimaryMouse,
     Crouch,
     Count
@@ -88,7 +88,7 @@ public:
     const GameInputFrame& GetFrame() const { return m_frame; }
 
     void UpdateSession(CameraController& camera, GameTimer& timer) const;
-    bool UpdateInventory(WeaponPickupSystem& pickup, ECSRegistry& registry,
+    bool UpdateInventory(WeaponPickupSystem& pickup, SceneManager& scene,
         Entity player, const CameraClass* camera) const;
 
 private:

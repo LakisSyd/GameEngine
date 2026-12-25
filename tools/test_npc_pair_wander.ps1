@@ -22,7 +22,7 @@ function Check([bool]$Condition, [string]$Message) { if (!$Condition) { throw "$
 # Keep the same arena floor, actor capsules and equipped weapons for every case.
 # Both opponents receive a normal Stop command. Neither can grant its observers a target.
 $template = Join-Path $OutputDirectory 'template.json'
-& (Join-Path $project 'scripts/build_npc_cover_fixture.ps1') -Scene (Join-Path $project 'CombatTrainingGround.json') -Output $template
+& (Join-Path $project 'scripts/build_npc_cover_fixture.ps1') -Scene (Join-Path $project 'levels/CombatTrainingGround.json') -Output $template
 $base = Get-Content -LiteralPath $template -Raw -Encoding UTF8 | ConvertFrom-Json
 $base.objects = @($base.objects | Where-Object { $_.has_npc_combat -or $_.has_weapon -or $_.object_name -eq 'Combat Arena Floor' })
 $foe = $base.objects | Where-Object { $_.has_npc_combat -and $_.faction_id -eq 1 }

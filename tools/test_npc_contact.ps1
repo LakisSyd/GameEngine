@@ -16,7 +16,7 @@ $Output = (Resolve-Path -LiteralPath $Output).Path
 
 # Use the authored floor, central wall, fighters and inventory references.
 # The controlled cases move only the subject and disable opening patrols.
-$scene = Get-Content -LiteralPath (Join-Path $project 'CombatTrainingGround.json') -Raw |
+$scene = Get-Content -LiteralPath (Join-Path $project 'levels/CombatTrainingGround.json') -Raw |
     ConvertFrom-Json
 $floor = $scene.objects | Where-Object object_name -eq 'Combat Arena Floor'
 $wall = $scene.objects | Where-Object object_name -eq 'Central High Wall'

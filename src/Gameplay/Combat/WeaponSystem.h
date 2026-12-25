@@ -1,7 +1,9 @@
 #pragma once
+#include "Gameplay/Inventory/HandsComponent.h"
 #include "WeaponComponent.h"
 #include "WeaponFiringRules.h"
 #include "DamageSystem.h"
+#include "Gameplay/AI/Components/NPCComponents.h"
 #include <ECSRegistry.h>
 #include <Components.h>
 #include "Gameplay/Player/GameplayInputSystem.h"
@@ -26,6 +28,11 @@ public:
     static Entity GetEquippedWeaponEntity(ECSRegistry& registry, Entity owner)
     {
         if (!registry.IsAlive(owner)) return INVALID_ENTITY;
+        if (const auto* hands = registry.GetComponent<HandsComponent>(owner))
+        {
+            const Entity held = hands->Weapon();
+            return registry.IsAlive(held) && registry.HasComponent<WeaponComponent>(held) ? held : INVALID_ENTITY;
+        }
         if (const auto* equipped = registry.GetComponent<EquippedWeaponComponent>(owner))
             if (registry.HasComponent<WeaponComponent>(equipped->weapon))
                 return equipped->weapon;
@@ -84,8 +91,10 @@ public:
         const XMFLOAT3& origin, const XMFLOAT3& direction,
         btDynamicsWorld* world, DamageSystem& damageSystem,
         PhysicsDebugRenderer* debugRenderer, const PhysicsDebugSettings& debugSettings,
-        ID3D11Device* device, JobSystem& jobs)
+        ID3D11Device* device, JobSystem& jobs,
+        Entity* blockedFriendly = nullptr)
     {
+        if (blockedFriendly) *blockedFriendly = INVALID_ENTITY;
         if (!world || !registry.IsAlive(shooterEntity) ||
             !registry.HasComponent<ActiveComponent>(shooterEntity) ||
             !WeaponFiringRules::ValidRay(origin, direction)) return false;
@@ -114,6 +123,32 @@ public:
         const XMFLOAT3 muzzleDirection = normalized;
         normalized = WeaponFiringRules::ConeDirection(normalized,
             weapon->spreadDegrees * motionScale + weapon->currentRecoilDegrees, radial, angular);
+        // Луч останавливается на ПЕРВОМ объекте. Стена перед целью принимает
+        // попадание сама; урон не переносится на выбранного AI персонажа за ней.
+        PhysicsRaycastHit rayHit{};
+        const bool hit = PhysicsRaycast::CastRay(origin, normalized, world,
+            weapon->range, shooterEntity, shooterObject, rayHit);
+        // NPC передаёт blockedFriendly, чтобы проверить именно окончательный
+        // луч ПОСЛЕ разброса. Центральный луч мог пройти рядом с союзником,
+        // тогда как случайная пуля попала бы в него. Патрон и cooldown ещё не
+        // потрачены; игрок вызывает тот же метод без этого ограничения.
+        if (hit && blockedFriendly)
+        {
+            const auto* shooterFaction =
+                registry.GetComponent<FactionComponent>(shooterEntity);
+            const auto* hitFaction =
+                registry.GetComponent<FactionComponent>(rayHit.entity);
+            const auto* hitVitals =
+                registry.GetComponent<CharacterVitalsComponent>(rayHit.entity);
+            if (shooterFaction && hitFaction && hitVitals &&
+                hitVitals->health > 0.0f &&
+                GetFactionRelation(shooterFaction->faction,
+                    hitFaction->faction) == FactionRelation::Friendly)
+            {
+                *blockedFriendly = rayHit.entity;
+                return false;
+            }
+        }
         WeaponFiringRules::CommitShot(*weapon, motionScale);
         // Empty weapons begin their mechanical reload immediately. NPC tactics
         // will later decide how the character behaves during this timer.
@@ -122,12 +157,6 @@ public:
         if (weapon->muzzleFlashEnabled)
             if (auto* particles = ParticleSystem::GetActiveSystem())
                 particles->EmitMuzzleFlash(origin, muzzleDirection, weapon->muzzleFlashScale);
-
-        // Луч останавливается на ПЕРВОМ объекте. Стена перед целью принимает
-        // попадание сама; урон не переносится на выбранного AI персонажа за ней.
-        PhysicsRaycastHit rayHit{};
-        const bool hit = PhysicsRaycast::CastRay(origin, normalized, world,
-            weapon->range, shooterEntity, shooterObject, rayHit);
         if (debugRenderer && debugSettings.showWeaponShotRays)
         {
             const XMFLOAT3 end = rayHit.collisionObject ? rayHit.position
@@ -181,7 +210,7 @@ public:
         if (input.Pressed(GameAction::Reload))
             RequestReload(registry, player);
         weapon->triggerHeld = !weapon->isReloading &&
-            !suppressFire && input.Down(GameAction::Fire);
+            !suppressFire && input.Down(GameAction::Aim) && input.Down(GameAction::Fire);
         if (!weapon->triggerHeld) return;
         const CameraClass::Ray ray = weaponShotRay ? *weaponShotRay
             : CameraClass::Ray{ camera->GetPosition(), camera->GetForward() };
