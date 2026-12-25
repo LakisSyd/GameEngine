@@ -9,6 +9,7 @@
 #include "DebugHud.h"
 #include <windows.h>
 #include "PlayerComponents.h"
+#include <Physics/CharacterRagdoll.h>
 
 enum class EngineMode
 {
@@ -80,7 +81,10 @@ public:
         {
             player->aimMode = PlayerComponent::AimMode::Hip;
         }
-
+        if (input.Pressed(GameAction::Test))
+        {
+            RagdollSystem::Recover(registry, m_player);
+        }
         // Future gameplay systems:
         // InteractionSystem::Update(...);
         // MissionDirector::Update(...);

@@ -32,6 +32,7 @@ enum class AnimationState
     Search3 = 20,
     RiflePeekLeft = 21,
     RiflePeekRight = 22,
+    GetUpBack,
 };
 
 struct AnimationBinding
@@ -421,7 +422,8 @@ struct AnimationComponent
         // Пустой слот пропускается. Пока клипы не назначены, NPC просто стоит.
         { AnimationState::Search1, "" },
         { AnimationState::Search2, "" },
-        { AnimationState::Search3, "" }
+        { AnimationState::Search3, "" },
+        { AnimationState::GetUpBack, "Kevin_GetUp" }
     };
 
     std::vector<DirectX::XMFLOAT4X4> finalBoneMatrices;

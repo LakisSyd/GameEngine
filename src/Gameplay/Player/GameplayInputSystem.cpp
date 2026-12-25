@@ -18,7 +18,7 @@ namespace
             action == GameAction::SlowerTime ||
             action == GameAction::FasterTime ||
             action == GameAction::ToggleDebugHud ||
-            action == GameAction::ToggleEventLog;
+            action == GameAction::ToggleEventLog || action == GameAction::Test;
     }
 
     bool IsLocomotionAction(GameAction action)
@@ -53,6 +53,7 @@ GameplayInputSystem::GameplayInputSystem()
     SetBindings(GameAction::MoveBackward, { B::Key('S') });
     SetBindings(GameAction::MoveLeft, { B::Key('A') });
     SetBindings(GameAction::MoveRight, { B::Key('D') });
+    SetBindings(GameAction::Test, { B::Key('U') });
     SetBindings(GameAction::Jump, { B::Key(VK_SPACE) });
     SetBindings(GameAction::Sprint, {
         B::Key(VK_SHIFT), B::Key(VK_LSHIFT), B::Key(VK_RSHIFT) });
@@ -120,6 +121,8 @@ std::wstring GameplayInputSystem::GetBindingLabel(GameAction action) const
     }
     return L"KEY";
 }
+
+
 
 void GameplayInputSystem::Sample(InputClass* input, bool playMode,
     bool gameplayEnabled, bool locomotionEnabled)

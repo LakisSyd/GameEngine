@@ -1378,6 +1378,24 @@ bool ApplicationClass::Frame(float dt)
         locomotionEnabled);
     const GameInputFrame& gameInput = m_gameplayInputSystem.GetFrame();
 
+    if (isPlayMode && m_inputManager.WasKeyPressed('J'))
+    {
+        auto& registry = m_sceneManager.GetECSRegistry();
+        const Entity player = m_gameplayController.GetPlayerEntity();
+
+        if (player != INVALID_ENTITY)
+            FallenCharacter::Begin(registry, player);
+    }
+
+    if (isPlayMode && playerFallen &&
+        gameInput.Pressed(GameAction::Test))
+    {
+        RagdollSystem::Recover(
+            m_sceneManager.GetECSRegistry(),
+            m_gameplayController.GetPlayerEntity()
+        );
+    }
+
     if (isPlayMode)
         m_gameplayInputSystem.UpdateSession(
             m_cameraController, timer);
@@ -1863,7 +1881,14 @@ bool ApplicationClass::Frame(float dt)
         m_camera.get(), PhysicsWorld::Get().GetWorld(),
         animationStudioTarget, animationStudio ? dt : 0.0f);
     if (isPlayMode)
-        RagdollSystem::Update(m_sceneManager.GetECSRegistry(), true);
+    {
+        auto& registry = m_sceneManager.GetECSRegistry();
+
+        RagdollSystem::Update(registry, true);
+
+        RagdollSystem::UpdateRecovery(
+            registry, simulationDeltaTime);
+    }
     m_sceneManager.UpdateLights();
     finishBattleStage(m_battleSceneMs,
         m_battleCurrentTiming.sceneMs);

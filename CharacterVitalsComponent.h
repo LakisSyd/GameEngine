@@ -10,11 +10,20 @@ struct CharacterVitalsComponent
     float health = 100.0f;
     float maxHealth = 100.0f;
 
+    enum class LifeState : uint8_t //состояния
+    {
+        Conscious,
+        Unconscious,
+        Dead
+    };
+
     // Потеря HP в секунду после ранения. Повязка обнуляет скорость кровотечения,
     // но не восстанавливает HP и не лечит повреждения зон тела.
     float bleedingRate = 0.0f;
     // Общий прогресс перевязки в секундах; новый удар сбрасывает его.
     float firstAidProgress = 0.0f;
+
+    LifeState state = LifeState::Conscious;
 
     // Per-region impairment persists with the character independently of HP.
     CharacterBodyDamage body;

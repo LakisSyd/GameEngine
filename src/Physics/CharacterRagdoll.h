@@ -22,6 +22,21 @@ struct FallenCharacter
     }
 };
 
+struct RagdollRecoveryComponent
+{
+    std::vector<DirectX::XMFLOAT4X4> startPose;
+
+    float elapsedTime = 0.0f;
+    float blendDuration = 0.5f;
+
+    bool blending = true;
+    bool getUpStarted = false;
+
+    int getUpAnimationIndex = -1;
+
+    std::vector<DirectX::XMFLOAT4X4> targetPose;
+};
+
 // One doll owns all its constraints and rigid bodies. Its ECS owner is move-only.
 class CharacterRagdoll
 {
@@ -50,6 +65,8 @@ class CharacterRagdoll
         return XMMatrixRotationQuaternion(XMVectorSet(q.x(), q.y(), q.z(), q.w())) *
             XMMatrixTranslation(p.x(), p.y(), p.z());
     }
+
+    
 
     // Fingers, toes and helper joints follow the same rigid delta as their limb.
     static Part Owner(std::string_view name)
@@ -105,6 +122,33 @@ public:
         if (!world || PhysicsWorld::Get().GetWorld() != world) return;
         for (auto& joint : joints) world->removeConstraint(joint.get());
         for (auto& link : links) world->removeRigidBody(link.body.get());
+    }
+
+    btVector3 GetPelvisPosition() const
+    {
+        return links[Pelvis].body->getCenterOfMassPosition();
+    }
+
+    btQuaternion GetPelvisRotation() const
+    {
+        return links[Pelvis].body->getOrientation();
+    }
+
+    bool IsSettled() const
+    {
+        for (const auto& link : links)
+        {
+            if (!link.body)
+                return false;
+
+            if (link.body->getLinearVelocity().length2() > 0.04f)
+                return false;
+
+            if (link.body->getAngularVelocity().length2() > 0.09f)
+                return false;
+        }
+
+        return true;
     }
 
     bool Start(const std::unordered_map<std::string, AssimpModelClass::BoneInfo>& bones,
@@ -253,6 +297,178 @@ struct RagdollComponent
 
 namespace RagdollSystem
 {
+
+    inline DirectX::XMFLOAT4X4 BlendBone(
+        const DirectX::XMFLOAT4X4& from,
+        const DirectX::XMFLOAT4X4& to,
+        float alpha)
+    {
+        using namespace DirectX;
+
+        XMVECTOR scaleA, rotationA, positionA;
+        XMVECTOR scaleB, rotationB, positionB;
+
+        if (!XMMatrixDecompose(
+            &scaleA, &rotationA, &positionA,
+            XMLoadFloat4x4(&from)))
+            return to;
+
+        if (!XMMatrixDecompose(
+            &scaleB, &rotationB, &positionB,
+            XMLoadFloat4x4(&to)))
+            return to;
+
+        const XMVECTOR scale =
+            XMVectorLerp(scaleA, scaleB, alpha);
+
+        const XMVECTOR position =
+            XMVectorLerp(positionA, positionB, alpha);
+
+        const XMVECTOR rotation =
+            XMQuaternionSlerp(rotationA, rotationB, alpha);
+
+        XMFLOAT4X4 result;
+
+        XMStoreFloat4x4(
+            &result,
+            XMMatrixAffineTransformation(
+                scale,
+                XMVectorZero(),
+                rotation,
+                position
+            )
+        );
+
+        return result;
+    }
+
+    inline void UpdateRecovery(
+        ECSRegistry& registry,
+        float deltaTime)
+    {
+        std::vector<Entity> finished;
+
+        registry.ForEach<RagdollRecoveryComponent>(
+            [&](Entity id, RagdollRecoveryComponent& recovery)
+            {
+                auto* animation =
+                    registry.GetComponent<AnimationComponent>(id);
+
+                if (!animation ||
+                    !registry.HasComponent<ActiveComponent>(id))
+                {
+                    finished.push_back(id);
+                    return;
+                }
+
+                auto& pose = animation->finalBoneMatrices;
+
+                // Проверяем размеры до обращения к костям.
+                if (pose.empty() ||
+                    pose.size() != recovery.startPose.size() ||
+                    pose.size() != recovery.targetPose.size())
+                {
+                    finished.push_back(id);
+                    return;
+                }
+
+                // Смешивание завершено.
+                // Удерживаем первый кадр Kevin_GetUp.
+                if (!recovery.blending)
+                {
+                    pose = recovery.targetPose;
+                    return;
+                }
+
+                recovery.elapsedTime += deltaTime;
+
+                float alpha = std::clamp(
+                    recovery.elapsedTime /
+                    max(recovery.blendDuration, 0.0001f),
+                    0.0f, 1.0f
+                );
+
+                // Smoothstep.
+                alpha = alpha * alpha * (3.0f - 2.0f * alpha);
+
+                for (size_t i = 0; i < pose.size(); ++i)
+                {
+                    pose[i] = BlendBone(
+                        recovery.startPose[i],
+                        recovery.targetPose[i],
+                        alpha
+                    );
+                }
+
+                if (alpha >= 1.0f)
+                {
+                    recovery.blending = false;
+                    pose = recovery.targetPose;
+                }
+            });
+
+        for (Entity id : finished)
+        {
+            registry.RemoveComponent<RagdollRecoveryComponent>(id);
+        }
+    }
+  
+    inline bool Recover(ECSRegistry& registry, Entity id)
+    {
+        auto* state = registry.GetComponent<RagdollComponent>(id);
+        auto* transform = registry.GetComponent<TransformComponent>(id);
+
+        if (!state || !state->doll || !transform)
+            return false;
+
+        if (!state->doll->IsSettled())
+            return false;
+
+        const btVector3 pelvis = state->doll->GetPelvisPosition();
+
+        auto* mesh =
+            registry.GetComponent<MeshRendererComponent>(id);
+
+        if (!mesh || !mesh->model)
+            return false;
+
+        const int getUpIndex =
+            mesh->model->FindAnimationIndexByName("Kevin_GetUp");
+
+        if (getUpIndex < 0)
+            return false;
+
+        transform->position.x = pelvis.x();
+        transform->position.z = pelvis.z();
+
+        RagdollRecoveryComponent recovery;
+
+        recovery.getUpAnimationIndex = getUpIndex;
+
+        // Последняя физическая поза.
+        state->doll->Sample(
+            transform->GetWorldMatrix(),
+            recovery.startPose
+        );
+
+        // Первый кадр анимации подъёма.
+        mesh->model->ComputeBoneMatrices(
+            getUpIndex,
+            0.0f,
+            recovery.targetPose
+        );
+
+        registry.AddComponent<RagdollRecoveryComponent>(
+            id, std::move(recovery)
+        );
+
+        registry.AddComponent<ActiveComponent>(
+            id, ActiveComponent{}
+        );
+
+        return true;
+    }
+
     inline void Update(ECSRegistry& registry, bool playing)
     {
         std::vector<Entity> release;
@@ -265,7 +481,18 @@ namespace RagdollSystem
             if (!playing || registry.HasComponent<ActiveComponent>(id) ||
                 !animation || !mesh || !mesh->model || !transform)
             {
-                if (state && animation) animation->finalBoneMatrices = state->doll->original;
+                if (state && animation)
+                {
+                    if (const auto* recovery =
+                        registry.GetComponent<RagdollRecoveryComponent>(id))
+                    {
+                        animation->finalBoneMatrices = recovery->startPose;
+                    }
+                    else
+                    {
+                        animation->finalBoneMatrices = state->doll->original;
+                    }
+                }
                 release.push_back(id);
                 return;
             }

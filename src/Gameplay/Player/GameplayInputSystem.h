@@ -24,6 +24,7 @@ enum class GameAction : std::size_t
     DropItem, Slot1, Slot2, Slot3, ToggleDebugHud, ToggleEventLog,
     PrimaryMouse,
     Crouch,
+    Test,
     Count
 };
 
@@ -90,6 +91,8 @@ public:
     void UpdateSession(CameraController& camera, GameTimer& timer) const;
     bool UpdateInventory(WeaponPickupSystem& pickup, SceneManager& scene,
         Entity player, const CameraClass* camera) const;
+
+
 
 private:
     static constexpr std::size_t ActionCount = static_cast<std::size_t>(GameAction::Count);
